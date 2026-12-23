@@ -69,6 +69,9 @@ const unsigned char P25_LCF_GROUP   = 0x00U;
 const unsigned char P25_LCF_GRP_VCH_GRANT = 0x02U;
 const unsigned char P25_LCF_PRIVATE = 0x03U;
 
+const unsigned char P25_LCF_TSBK_STS_UPDT    = 0x18U;
+const unsigned char P25_LCF_TSBK_STS_Q_RSP   = 0x19U;
+const unsigned char P25_LCF_TSBK_STS_Q       = 0x1AU;
 const unsigned char P25_LCF_TSBK_CALL_ALERT  = 0x1FU;
 const unsigned char P25_LCF_TSBK_ACK_RSP_FNE = 0x20U;
 

@@ -45,6 +45,7 @@ public:
 	void encodeLDU2(unsigned char* data);
 
 	bool decodeTSDU(const unsigned char* data);
+	unsigned int getStatus() const;
 	void encodeTSDU(unsigned char* data);
 
 	void setMI(const unsigned char* mi);
@@ -86,6 +87,7 @@ private:
 	unsigned int   m_srcId;
 	unsigned int   m_dstId;
 	unsigned char  m_serviceType;
+	unsigned int   m_status;
 	CRS634717      m_rs;
 	CP25Trellis    m_trellis;
 

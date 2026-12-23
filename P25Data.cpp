@@ -46,6 +46,8 @@ m_lcf(0x00U),
 m_emergency(false),
 m_srcId(0U),
 m_dstId(0U),
+m_serviceType(0U),
+m_status(0U),
 m_rs(),
 m_trellis()
 {
@@ -65,6 +67,8 @@ CP25Data& CP25Data::operator=(const CP25Data& data)
 
 		m_srcId = data.m_srcId;
 		m_dstId = data.m_dstId;
+		m_status = data.m_status;
+		m_serviceType = data.m_serviceType;
 
 		m_emergency = data.m_emergency;
 
@@ -430,6 +434,17 @@ bool CP25Data::decodeTSDU(const unsigned char* data)
     tsbkValue = (tsbkValue << 8) + tsbk[9U];
 
     switch (m_lcf) {
+	    case P25_LCF_TSBK_STS_UPDT:
+	    case P25_LCF_TSBK_STS_Q_RSP:
+		// Single unprotected standard status blocks only.
+		if ((tsbk[0U] & 0xC0U) != 0x80U || m_mfId != 0U)
+			return false;
+
+		m_status = (unsigned int)(tsbkValue >> 48);           // User status and unit status
+		m_dstId  = (unsigned int)((tsbkValue >> 24) & 0xFFFFFFU);
+		m_srcId  = (unsigned int)(tsbkValue & 0xFFFFFFU);
+		break;
+
 		case P25_LCF_GROUP:
 		m_emergency = ((tsbkValue >> 63) & 0x01U) == 0x01U;         // Emergency flag (bit 63)
 		m_dstId = (unsigned int)((tsbkValue >> 24) & 0xFFFFU);      // Group Address (16 bits)
@@ -481,6 +496,7 @@ void CP25Data::encodeTSDU(unsigned char* data)
 		tsbkValue = (tsbkValue << 24) + (m_srcId & 0xFFFFFFU);      // Source Radio Address (24 bits)
 		tsbkValue = (tsbkValue << 8) + 0U;                          // Reserved (8 bits)
 		break;
+	    case P25_LCF_TSBK_STS_Q:
 	    case P25_LCF_TSBK_CALL_ALERT:
 		tsbkValue = 0U;
 		tsbkValue = (tsbkValue << 16) + 0U;
@@ -606,6 +622,11 @@ unsigned int CP25Data::getDstId() const
 	return m_dstId;
 }
 
+unsigned int CP25Data::getStatus() const
+{
+	return m_status;
+}
+
 void CP25Data::setServiceType(unsigned char type)
 {
     m_serviceType = type;
@@ -626,6 +647,8 @@ void CP25Data::reset()
 	m_mfId  = 0x00U;
 	m_srcId = 0U;
 	m_dstId = 0U;
+	m_status = 0U;
+	m_serviceType = 0U;
 	m_emergency = false;
 }
 
