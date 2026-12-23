@@ -53,6 +53,17 @@ const unsigned int  P25_PDU_UNCONFIRMED_LENGTH_BYTES = 12U;
 const unsigned int  P25_PDU_FEC_LENGTH_BYTES         = 24U;
 const unsigned int  P25_PDU_FEC_LENGTH_BITS          = P25_PDU_FEC_LENGTH_BYTES * 8U;
 
+// A trellis block contains 98 dibits. Only the scratch buffer is byte aligned.
+const unsigned int P25_PDU_BLOCK_BITS  = 196U;
+const unsigned int P25_PDU_BLOCK_BYTES = (P25_PDU_BLOCK_BITS + 7U) / 8U;
+
+const unsigned char P25_PDU_FORMAT_RESPONSE    = 0x03U;
+const unsigned char P25_PDU_FORMAT_UNCONFIRMED = 0x15U;
+const unsigned char P25_PDU_FORMAT_CONFIRMED   = 0x16U;
+
+const unsigned char P25_PDU_SAP_IP           = 0x04U;
+const unsigned char P25_PDU_SAP_REGISTRATION = 0x20U;
+
 const unsigned int  P25_MI_LENGTH_BYTES = 9U;
 
 const unsigned char P25_ALGO_UNENCRYPT = 0x80U;
