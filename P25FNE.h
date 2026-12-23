@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#ifndef P25FNE_H
+#define P25FNE_H
+#include "P25PDU.h"
+
+#if defined(USE_P25)
+
+#include "P25NID.h"
+#include "P25UDP.h"
+#include "P25DataNetwork.h"
+#include <map>
+#include <string>
+#include <vector>
+
+// Conventional CAI registration and optional local RF packet services.
+class CP25FNE {
+public:
+	enum class Event {
+		NONE,
+		OFFER,
+		REGISTERED,
+		REJECTED,
+		DISCONNECT,
+		CONFLICT,
+		UDP_SENT,
+		UDP_ACK,
+		UDP_NACK,
+		UDP_RX,
+		UDP_BAD,
+		UDP_WRONG_ADDRESS,
+		TMS_ACK,
+		TMS_REPEAT,
+		ARS_SENT,
+		ARS_ACK,
+		ARS_NACK,
+		ARS_INVALID,
+		TEXT_SENT,
+		TEXT_ACK,
+		TEXT_RX,
+		TEXT_REPEAT,
+		TEXT_INVALID,
+		TEXT_ROUTED,
+		FRAGMENT_ACK,
+		GATEWAY_TX,
+		GATEWAY_RX,
+		SELECTIVE_RETRY,
+		REQUEST_RETRY,
+		REPAIRED
+	};
+	static constexpr uint32_t SERVER = 0x0A000002U;
+	struct Reply {
+		unsigned char air[4U * P25_LDU_FRAME_LENGTH_BYTES] = {};
+		unsigned int length                                = 0U;
+		unsigned int ns                                    = 0U;
+		CP25UDP udp;
+		uint32_t expectedIP    = 0U;
+		const char* arsStatus  = nullptr;
+		unsigned int messageID = 0U;
+		unsigned int units     = 0U;
+		unsigned int target    = 0U;
+		unsigned int fragment  = 0U;
+		bool last              = true;
+		bool retry             = false;
+		uint32_t retryMask     = 0U;
+		unsigned int attempt   = 0U;
+	};
+	bool configure(const std::string& ids, bool tmsProbe = false, bool ars = false, bool echo = false,
+	               bool route = false, const std::string& pool = "", bool motorola = false);
+	void setEchoGreeting(const std::u16string& text);
+	void setSinglePDU(bool enabled);
+	void attach(CP25DataNetwork* link);
+	bool external() const;
+	void snapshot();
+	bool restore(const CP25DataNetwork::Frame& packet);
+	bool finish(const CP25DataNetwork::Frame& packet);
+	void reset();
+	void clock(unsigned int ms);
+	Event process(const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
+	unsigned int registeredIP(unsigned int id) const;
+	unsigned int reservedIP(unsigned int id) const;
+
+private:
+	struct Assembly {
+		std::vector<unsigned char> data;
+		unsigned int window = 0U;
+		unsigned int total  = 0U;
+		unsigned int offset = 0U;
+		unsigned int header = 0U;
+		unsigned int mfid   = 0U;
+	};
+	struct TextState {
+		std::u16string queued;
+		std::u16string lastRx;
+		Assembly rx;
+		std::vector<unsigned char> packet;
+		unsigned int part      = 0U;
+		unsigned int sender    = 2U;
+		unsigned int rxTarget  = 0U;
+		unsigned int delay     = 0U;
+		unsigned int expiry    = 0U;
+		unsigned int ackWindow = 0U;
+		unsigned int txID      = 0U;
+		unsigned int rxWindow  = 0U;
+		unsigned int rxID      = 0U;
+		bool retry             = false;
+		bool retried           = false;
+		bool delivered         = false;
+	};
+	// Keep the original datagram until link confirmation or timeout.
+	struct RetryState {
+		std::vector<unsigned char> payload;
+		unsigned int sequenceField = 0U;
+		unsigned int attempts      = 0U;
+		unsigned int cooldown      = 0U;
+	};
+	// State belongs to one permitted LLID. A pending ACCEPT is not a lease.
+	struct Peer {
+		RetryState arq;
+		CP25PDU::Repair inbound;
+		unsigned int session        = 0U;
+		unsigned int requestID      = 0U;
+		bool arsReady               = false;
+		bool recovering             = false;
+		bool restoreBlocked         = false;
+		unsigned int recoveryWindow = 0U;
+		unsigned int ip             = 0U;
+		unsigned int pending        = 0U;
+		unsigned int lease          = 0U;
+		unsigned int cooldown       = 0U;
+		unsigned int ns             = 0U;
+		unsigned int next           = 0U;
+		unsigned int request        = 0U;
+		unsigned int mfid           = 0U;
+		unsigned int probeDelay     = 0U;
+		unsigned int probeWindow    = 0U;
+		unsigned int udpPending     = 0U;
+		unsigned int udpNS          = 0U;
+		bool arsPending             = false;
+		bool assignedIP             = false;
+		unsigned int arsDelay       = 0U;
+		unsigned int tmsWindow      = 0U;
+		bool tmsReady               = false;
+		unsigned int tmsNS          = 0U;
+		TextState text;
+	};
+	void status(unsigned int id, Peer& peer, unsigned int result);
+	Event receiveConnect(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply);
+	Event receiveDisconnect(Peer& peer, const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
+	Event receiveAcceptResponse(Peer& peer, const CP25PDU& pdu, Reply& reply);
+
+	void release(unsigned int id, Peer& peer);
+	CP25DataNetwork* m_link      = nullptr;
+	unsigned int m_session       = 0U;
+	bool m_firstSnapshot         = true;
+	unsigned int m_restoreWindow = 0U;
+	bool m_tmsProbe              = false;
+	bool m_ars                   = false;
+	bool m_echo                  = false;
+	bool m_route                 = false;
+	bool m_singlePDU             = false;
+	std::u16string m_greeting    = u"P25 TEST";
+	unsigned int m_nextTextID    = 1U;
+	uint16_t m_ident             = 0x5177U;
+	std::map<unsigned int, Peer> m_peers;
+	// Reservations survive disconnects and reset. Peer::ip is the observed RF address.
+	std::vector<unsigned int> m_order;
+	uint32_t m_firstIP = 0U, m_lastIP = 0U;
+	bool m_motorola = false;
+	uint32_t logicalIP(unsigned int id, const Peer& peer) const;
+	bool reportAddress(unsigned int id, const Peer& peer, bool changed);
+};
+#endif
+#endif
