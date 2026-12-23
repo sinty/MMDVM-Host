@@ -506,6 +506,254 @@ CP25FNE::Event CP25FNE::receiveAcceptResponse(Peer& peer, const CP25PDU& pdu, Re
 	return Event::NONE;
 }
 
+CP25FNE::Event CP25FNE::forward(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply, const unsigned char* ip,
+                                unsigned int size)
+{
+	// A fresh service response in the final minute renews an active
+	// registration. A host reconnect or an RF ACK alone never does.
+	const auto& udp    = reply.udp;
+	const bool service = peer.tmsWindow && udp.src == peer.ip && udp.dst == SERVER && udp.sport == TMS_PORT &&
+	                     udp.dport == TMS_PORT && udp.size == 4U && !udp.payload[0U] && udp.payload[1U] == 2U &&
+	                     (udp.payload[2U] & 31U) == 31U && !udp.payload[3U];
+	const unsigned int renewal = service && peer.lease <= RENEWAL_WINDOW ? LEASE_TIME : 0U;
+	const uint32_t src         = logicalIP(pdu.llid(), peer);
+	uint32_t dst               = udp.dst;
+	if (m_firstIP && dst != SERVER && dst != 0xD0000021U) {
+		for (const auto& pair : m_peers)
+			if (pair.second.lease && !pair.second.recovering && pair.second.ip == dst) {
+				dst = logicalIP(pair.first, pair.second);
+				break;
+			}
+	}
+	unsigned char translated[1024U];
+	if (src != udp.src || dst != udp.dst) {
+		CP25UDP packet = udp;
+		packet.src     = src;
+		packet.dst     = dst;
+		if (packet.encode(translated, sizeof(translated), uint16_t(ip[4U] << 8 | ip[5U])) != size)
+			return Event::UDP_BAD;
+		ip = translated;
+	}
+	if (!m_link->write(Link::RX, pdu.llid(), peer.session, renewal, src, 0, ip, size))
+		return Event::NONE;
+	if (service)
+		peer.tmsWindow = 0U;
+	if (renewal)
+		peer.lease = renewal;
+	encodeResponse(reply, nid, pdu, false, 0U);
+	return Event::GATEWAY_RX;
+}
+
+CP25FNE::Event CP25FNE::transmit(const Link::Frame& frame, CP25NID& nid, bool idle, Reply& reply)
+{
+	reply = Reply{};
+	if (!m_link || frame.op != Link::TX)
+		return Event::NONE;
+	auto reject = [&](unsigned int reason) {
+		m_link->write(Link::STATUS, frame.id, frame.session, frame.request, frame.ip, reason);
+		return Event::NONE;
+	};
+	CP25UDP udp;
+	auto it = m_peers.find(frame.id);
+	if (!frame.request || it == m_peers.end() || !it->second.lease || frame.session != it->second.session ||
+	    frame.ip != logicalIP(frame.id, it->second) || frame.data.size() > MAX_TEXT_PACKET ||
+	    !udp.decode(frame.data.data(), frame.data.size()) || udp.src != SERVER || udp.dst != frame.ip ||
+	    udp.src == udp.dst || udp.sport != udp.dport ||
+	    (udp.dport != ARS_PORT && udp.dport != TMS_PORT && udp.dport != LRRP_PORT))
+		return reject(Link::INVALID);
+	// Only the one-shot immediate request with a four-byte transaction ID.
+	static const unsigned char immediate[] = {0x05U, 0x06U, 0x22U, 0x04U};
+	if (udp.dport == LRRP_PORT && (udp.size != 8U || ::memcmp(udp.payload, immediate, sizeof(immediate))))
+		return reject(Link::INVALID);
+	Peer& peer = it->second;
+	if (!idle || peer.udpPending)
+		return reject(Link::BUSY);
+	const bool ars                     = udp.dport == ARS_PORT;
+	static const unsigned char probe[] = {0U, 3U, 0xF0U, 0U, 3U};
+	const bool check =
+	    udp.dport == TMS_PORT && udp.size == sizeof(probe) && !::memcmp(udp.payload, probe, sizeof(probe));
+	if (peer.recovering ? !check : (!ars && !peer.arsReady))
+		return reject(Link::INVALID);
+	const unsigned int ns     = ars ? 0U : peer.next;
+	unsigned char header[12U] = {0x76U, 0xC4U};
+	put32(header + 2U, frame.id);
+	header[8U]                  = 0x88U | (ns << 4);
+	constexpr unsigned int term = P25_TERM_FRAME_LENGTH_BYTES;
+	for (unsigned int i = 0U; i < 2U; ++i) {
+		preamble(reply.air + reply.length, nid, P25_DUID_TERM, term);
+		reply.length += term;
+	}
+	const unsigned char* payload = frame.data.data();
+	unsigned char translated[MAX_TEXT_PACKET];
+	if (peer.ip != frame.ip) {
+		udp.dst = peer.ip;
+		if (udp.encode(translated, sizeof(translated), uint16_t(payload[4U] << 8 | payload[5U])) != frame.data.size())
+			return reject(Link::INVALID);
+		payload = translated;
+	}
+	if (!appendUDP(peer, reply, nid, header, payload, frame.data.size())) {
+		reply.length = 0U;
+		return reject(Link::INVALID);
+	}
+	peer.requestID = frame.request;
+	if (check)
+		peer.tmsWindow = 16000U;
+	peer.arsPending = ars;
+	peer.udpPending = ACK_TIMEOUT;
+	peer.udpNS = reply.ns = ns;
+	peer.next             = (ns + 1U) & 7U;
+	m_link->write(Link::STATUS, frame.id, frame.session, frame.request, frame.ip, Link::QUEUED);
+	return Event::GATEWAY_TX;
+}
+
+bool CP25FNE::appendUDP(Peer& peer, Reply& reply, CP25NID& nid, unsigned char* header, const unsigned char* payload,
+                        unsigned int size)
+{
+	if (!appendPDU(reply, nid, header, payload, size))
+		return false;
+	peer.arq.payload.assign(payload, payload + size);
+	peer.arq.sequenceField = header[8U];
+	peer.arq.attempts = peer.arq.cooldown = 0U;
+	return true;
+}
+
+CP25FNE::Event CP25FNE::retryBlocks(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply)
+{
+	RetryState& retry = peer.arq;
+	if (!peer.lease || !peer.udpPending || retry.payload.empty() || retry.attempts >= 2U || retry.cooldown ||
+	    (m_link && (!m_link->connected() || !peer.requestID)) || (pdu.header()[1] & 7U) != peer.udpNS ||
+	    (pdu.mfid() && pdu.mfid() != peer.mfid))
+		return Event::NONE;
+	const uint32_t mask = pdu.retryMask((retry.payload.size() + 4U + 15U) / 16U);
+	if (!mask)
+		return Event::NONE;
+	unsigned char header[12U] = {0x76U, 0xC4U};
+	put32(header + 2U, pdu.llid());
+	header[8U] = retry.sequenceField & 0x7FU; // SYN clear, same N(S) and FSNF
+	for (unsigned int i = 0; i < 2; ++i) {
+		preamble(reply.air + reply.length, nid, P25_DUID_TERM, P25_TERM_FRAME_LENGTH_BYTES);
+		reply.length += P25_TERM_FRAME_LENGTH_BYTES;
+	}
+	if (!appendPDU(reply, nid, header, retry.payload.data(), retry.payload.size(), mask)) {
+		reply = Reply{};
+		return Event::NONE;
+	}
+	reply.retryMask = mask;
+	reply.ns        = peer.udpNS;
+	reply.attempt   = ++retry.attempts;
+	retry.cooldown  = 250U;
+	// Keep the original request, ACK deadline and gateway transaction.
+	return Event::SELECTIVE_RETRY;
+}
+
+CP25FNE::Event CP25FNE::repair(CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply)
+{
+	reply   = Reply{};
+	auto it = m_peers.find(pdu.llid());
+	if (!canSend || it == m_peers.end() || !it->second.lease || (m_link && !m_link->connected()) ||
+	    (!m_link && !m_ars && !m_tmsProbe && !m_echo && !m_route))
+		return Event::NONE;
+	auto& saved       = it->second.inbound;
+	const auto result = pdu.combine(saved);
+	reply.ns          = pdu.sequence();
+	if (result == CP25PDU::Result::COMPLETE)
+		return Event::REPAIRED;
+	if (result != CP25PDU::Result::PARTIAL || saved.attempts >= 2U)
+		return Event::NONE;
+
+	// TIA-102.BAAA-A 6.5: outbound, class 2, type 0, N(R) = N(S).
+	// One half-rate block. Set all unused flags, including bits 32..63.
+	unsigned char header[12U] = {0x23U};
+	header[1U]                = 0x80U | reply.ns;
+	::memcpy(header + 2U, pdu.header() + 2U, 4U);
+	header[6U] = 0x81U;
+	CCRC::addCCITT162(header, 12U);
+	unsigned char flags[12U] = {};
+	const uint64_t received  = ~uint64_t(saved.missing);
+	for (unsigned int i = 0; i < 8; ++i)
+		flags[i] = static_cast<unsigned char>(received >> (8 * i));
+	put32(flags + 8U, CP25PDU::packetCRC(flags, 8U));
+	unsigned char fec[P25_PDU_BLOCK_BYTES] = {};
+	CP25Trellis trellis;
+	trellis.encode12(header, fec);
+	CP25Utils::encode(fec, reply.air, airBit(112U), airBit(308U));
+	trellis.encode12(flags, fec);
+	CP25Utils::encode(fec, reply.air, airBit(308U), airBit(504U));
+	preamble(reply.air, nid, P25_DUID_PDU, ACCEPT_BYTES);
+	preamble(reply.air + ACCEPT_BYTES, nid, P25_DUID_TERM, P25_TERM_FRAME_LENGTH_BYTES);
+	reply.length    = ACCEPT_BYTES + P25_TERM_FRAME_LENGTH_BYTES;
+	reply.retryMask = saved.missing;
+	reply.attempt   = ++saved.attempts;
+	return Event::REQUEST_RETRY;
+}
+
+bool CP25FNE::sendUDP(unsigned int id, CP25NID& nid, const CP25UDP& udp, Reply& reply)
+{
+	reply   = Reply{};
+	auto it = m_peers.find(id);
+	if (it == m_peers.end() || !it->second.lease || it->second.udpPending || !it->second.text.packet.empty() ||
+	    udp.dst != it->second.ip || udp.src != SERVER || udp.src == udp.dst)
+		return false;
+	Peer& peer = it->second;
+	unsigned char ip[MAX_PACKET];
+	const unsigned int size = udp.encode(ip, sizeof(ip), m_ident);
+	if (size == 0U)
+		return false;
+	unsigned char header[12U] = {0x76U, 0xC4U, 0U};
+	put32(header + 2U, id); // leading octet is the standard MFID
+	header[8U] = 0x88U | (peer.next << 4);
+	if (!appendUDP(peer, reply, nid, header, ip, size))
+		return false;
+	++m_ident;
+	reply.ns = peer.udpNS = peer.next;
+	peer.next             = (peer.next + 1U) & 7U;
+	peer.udpPending       = ACK_TIMEOUT;
+	peer.arsPending       = false;
+	return true;
+}
+
+CP25FNE::Event CP25FNE::receiveUDPResponse(Peer& peer, const CP25PDU& pdu, Reply& reply)
+{
+	const unsigned int id = pdu.llid();
+	reply.ns              = peer.udpNS;
+	if (pdu.isACK()) {
+		peer.udpPending = 0U;
+		status(id, peer, Link::ACK);
+		if (!peer.text.packet.empty()) {
+			++peer.text.part;
+			peer.text.retry   = false;
+			peer.text.retried = false;
+			peer.text.delay   = 300U;
+		}
+		if (peer.arsPending) {
+			peer.arsPending = false;
+			peer.arsReady   = true;
+			if (m_tmsProbe && !m_link) {
+				peer.probeDelay  = 2800U;
+				peer.probeWindow = 15000U;
+			}
+			return Event::ARS_ACK;
+		}
+		return Event::UDP_ACK;
+	}
+	if (pdu.isNACK()) {
+		peer.udpPending = peer.tmsWindow = 0U;
+		status(id, peer, Link::NACK);
+		if (!peer.text.packet.empty()) {
+			peer.text.retry = false;
+			peer.text.packet.clear();
+			peer.text.queued.clear();
+			peer.text.expiry = 0U;
+		}
+		if (peer.arsPending) {
+			peer.arsPending = false;
+			return Event::ARS_NACK;
+		}
+		return Event::UDP_NACK;
+	}
+	return Event::NONE;
+}
+
 CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply)
 {
 	reply                 = Reply{};
@@ -516,6 +764,15 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 	Peer& peer = it->second;
 
 	if (pdu.isResponse()) {
+		if (pdu.blocks() != 0U) {
+			if (!canSend)
+				return Event::NONE;
+			return retryBlocks(peer, pdu, nid, reply);
+		}
+
+		if (peer.lease && (peer.udpPending || peer.text.retry) && pdu.matchesResponse(peer.udpNS, peer.mfid))
+			return receiveUDPResponse(peer, pdu, reply);
+
 		return receiveAcceptResponse(peer, pdu, reply);
 	}
 

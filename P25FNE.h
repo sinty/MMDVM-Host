@@ -74,11 +74,14 @@ public:
 	void snapshot();
 	bool restore(const CP25DataNetwork::Frame& packet);
 	bool finish(const CP25DataNetwork::Frame& packet);
+	Event transmit(const CP25DataNetwork::Frame& packet, CP25NID& nid, bool idle, Reply& reply);
 	void reset();
 	void clock(unsigned int ms);
+	Event repair(CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
 	Event process(const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
 	unsigned int registeredIP(unsigned int id) const;
 	unsigned int reservedIP(unsigned int id) const;
+	bool sendUDP(unsigned int id, CP25NID& nid, const CP25UDP& udp, Reply& reply);
 
 private:
 	struct Assembly {
@@ -144,10 +147,16 @@ private:
 		unsigned int tmsNS          = 0U;
 		TextState text;
 	};
+	Event forward(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply, const unsigned char* ip,
+	              unsigned int size);
 	void status(unsigned int id, Peer& peer, unsigned int result);
+	bool appendUDP(Peer& peer, Reply& reply, CP25NID& nid, unsigned char* header, const unsigned char* payload,
+	               unsigned int size);
+	Event retryBlocks(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply);
 	Event receiveConnect(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply);
 	Event receiveDisconnect(Peer& peer, const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
 	Event receiveAcceptResponse(Peer& peer, const CP25PDU& pdu, Reply& reply);
+	Event receiveUDPResponse(Peer& peer, const CP25PDU& pdu, Reply& reply);
 
 	void release(unsigned int id, Peer& peer);
 	CP25DataNetwork* m_link      = nullptr;
