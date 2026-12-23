@@ -74,6 +74,7 @@ enum class SECTION {
 #endif
 #if defined(USE_P25)
 	P25_NETWORK,
+	P25_DATA_NETWORK,
 #endif
 #if defined(USE_NXDN)
 	NXDN_NETWORK,
@@ -484,6 +485,8 @@ bool CConf::read()
 #if defined(USE_P25)
 			else if (::strncmp(buffer, "[P25 Network]", 13U) == 0)
 				section = SECTION::P25_NETWORK;
+			else if (::strncmp(buffer, "[P25 Data Network]", 18U) == 0)
+				section = SECTION::P25_DATA_NETWORK;
 #endif
 #if defined(USE_NXDN)
 			else if (::strncmp(buffer, "[NXDN Network]", 14U) == 0)
@@ -898,6 +901,22 @@ bool CConf::read()
 					p = ::strtok(nullptr, ",\r\n");
 				}
 			}
+			else if (::strcmp(key, "FNEIds") == 0)
+				m_p25FNEIds = value;
+			else if (::strcmp(key, "FNEIPPool") == 0)
+				m_p25FNEIPPool = value;
+			else if (::strcmp(key, "FNEIPMotorola") == 0)
+				m_p25FNEIPMotorola = ::strcmp(value, "1") == 0;
+			else if (::strcmp(key, "FNETMSProbe") == 0)
+				m_p25FNETMSProbe = ::strcmp(value, "1") == 0;
+			else if (::strcmp(key, "FNEARS") == 0)
+				m_p25FNEARS = ::strcmp(value, "1") == 0;
+			else if (::strcmp(key, "FNETMSEcho") == 0)
+				m_p25FNETMSEcho = ::strcmp(value, "1") == 0;
+			else if (::strcmp(key, "FNETMSRoute") == 0)
+				m_p25FNETMSRoute = ::strcmp(value, "1") == 0;
+			else if (::strcmp(key, "FNETMSSinglePDU") == 0)
+				m_p25FNETMSSinglePDU = ::strcmp(value, "1") == 0;
 			else if (::strcmp(key, "RemoteGateway") == 0)
 				m_p25RemoteGateway = ::atoi(value) == 1;
 			else if (::strcmp(key, "SoftId") == 0)
@@ -1098,6 +1117,11 @@ bool CConf::read()
 				m_fusionNetworkDebug = ::atoi(value) == 1;
 #endif
 #if defined(USE_P25)
+		} else if (section == SECTION::P25_DATA_NETWORK) {
+			if (::strcmp(key, "Enable") == 0)
+				m_p25DataEnabled = ::strcmp(value, "1") == 0;
+			else if (::strcmp(key, "GatewayPort") == 0)
+				m_p25DataPort = (unsigned int)::atoi(value);
 		} else if (section == SECTION::P25_NETWORK) {
 			if (::strcmp(key, "Enable") == 0)
 				m_p25NetworkEnabled = ::atoi(value) == 1;
@@ -1763,6 +1787,51 @@ bool CConf::getP25SelfOnly() const
 std::vector<unsigned int> CConf::getP25WhiteList() const
 {
 	return m_p25WhiteList;
+}
+
+std::string CConf::getP25FNEIds() const
+{
+	return m_p25FNEIds;
+}
+
+std::string CConf::getP25FNEIPPool() const
+{
+	return m_p25FNEIPPool;
+}
+
+bool CConf::getP25FNEIPMotorola() const
+{
+	return m_p25FNEIPMotorola;
+}
+
+bool CConf::getP25DataEnabled() const
+{
+	return m_p25DataEnabled;
+}
+
+bool CConf::getP25FNETMSProbe() const
+{
+	return m_p25FNETMSProbe;
+}
+
+bool CConf::getP25FNEARS() const
+{
+	return m_p25FNEARS;
+}
+
+bool CConf::getP25FNETMSEcho() const
+{
+	return m_p25FNETMSEcho;
+}
+
+bool CConf::getP25FNETMSRoute() const
+{
+	return m_p25FNETMSRoute;
+}
+
+bool CConf::getP25FNETMSSinglePDU() const
+{
+	return m_p25FNETMSSinglePDU;
 }
 
 bool CConf::getP25RemoteGateway() const
