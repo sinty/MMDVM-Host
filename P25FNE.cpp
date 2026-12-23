@@ -54,6 +54,30 @@ constexpr uint16_t TMS_PORT  = 4007U;
 constexpr uint16_t ARS_PORT  = 4005U;
 constexpr uint16_t LRRP_PORT = 4001U;
 
+// Only device registration, never user login. Skip the two optional
+// length-prefixed fields without copying or exposing their contents.
+const char* arsError(const CP25UDP& udp, unsigned int id)
+{
+	const auto* payload = udp.payload;
+	if (udp.size < 7U || ((unsigned(payload[0U]) << 8) | payload[1U]) != udp.size - 2U)
+		return "length";
+	if (payload[2U] != 0xF0U || (payload[3U] != 0x20U && payload[3U] != 0x40U))
+		return "header";
+	const std::string rid = std::to_string(id);
+	if (payload[4U] > udp.size - 7U || payload[4U] != rid.size() || ::memcmp(payload + 5U, rid.data(), rid.size()) != 0)
+		return "device_id";
+	unsigned int pos = 5U + payload[4U];
+	for (unsigned int i = 0U; i < 2U; ++i) {
+		if (pos >= udp.size)
+			return "fields";
+		const unsigned int length = payload[pos++];
+		if (length > udp.size - pos)
+			return "fields";
+		pos += length;
+	}
+	return pos == udp.size ? nullptr : "trailing";
+}
+
 unsigned int airBit(unsigned int bit)
 {
 	return bit + 2U * (bit / 70U);
@@ -754,6 +778,370 @@ CP25FNE::Event CP25FNE::receiveUDPResponse(Peer& peer, const CP25PDU& pdu, Reply
 	return Event::NONE;
 }
 
+unsigned int CP25FNE::dueProbe() const
+{
+	if (m_tmsProbe) {
+		for (const auto& pair : m_peers) {
+			const Peer& peer = pair.second;
+			const bool textDue =
+			    peer.tmsReady && peer.text.expiry && !peer.text.delay && (!peer.text.ackWindow || peer.text.delivered);
+			if (peer.lease && !peer.udpPending && ((peer.probeWindow && !peer.probeDelay) || textDue))
+				return pair.first;
+		}
+	}
+	return 0U;
+}
+
+bool CP25FNE::queueText(unsigned int id, const std::u16string& text)
+{
+	if (!m_echo || !registeredIP(id) || !P25TMS::valid(text))
+		return false;
+	auto& peer = m_peers.at(id);
+	if (!peer.tmsReady || peer.text.expiry)
+		return false;
+	peer.text.queued = text;
+	peer.text.sender = 2U;
+	peer.text.delay  = 2800U;
+	peer.text.expiry = 35000U;
+	return true;
+}
+
+bool CP25FNE::sendText(unsigned int id, Peer& peer, CP25NID& nid, Reply& reply)
+{
+	TextState& textState = peer.text;
+	if (textState.packet.empty()) {
+		unsigned char body[P25TMS::MAX_BYTES];
+		const unsigned int size = P25TMS::encode(textState.queued, m_nextTextID, body, textState.sender);
+		if (!size || peer.ip == SERVER)
+			return false;
+		const CP25UDP udp{SERVER, peer.ip, TMS_PORT, TMS_PORT, body, size};
+		textState.packet.resize(28U + size);
+		if (!udp.encode(textState.packet.data(), textState.packet.size(), m_ident)) {
+			textState.packet.clear();
+			return false;
+		}
+		++m_ident;
+		textState.part  = 0U;
+		textState.retry = textState.retried = false;
+		textState.txID                      = m_nextTextID;
+		m_nextTextID                        = (m_nextTextID + 1U) & 31U;
+		textState.ackWindow                 = 0U;
+		textState.delivered                 = false;
+	}
+	const unsigned int total  = textState.packet.size();
+	const unsigned int offset = textState.part * FRAGMENT;
+	const unsigned int size =
+	    total <= MAX_PACKET || (m_singlePDU && !offset) ? total : std::min(FRAGMENT, total - offset);
+	const bool last           = offset + size == total;
+	unsigned char header[12U] = {0x76U, 0xC4U};
+	put32(header + 2U, id);
+	const unsigned int ns = textState.retry ? peer.udpNS : peer.next;
+	header[8U]            = (textState.part ? 0U : 0x80U) | (ns << 4) | (last ? 8U : 0U) | textState.part;
+	if (!appendUDP(peer, reply, nid, header, textState.packet.data() + offset, size))
+		return false;
+	reply.ns = peer.udpNS = ns;
+	peer.next             = (ns + 1U) & 7U;
+	reply.retry = textState.retried = textState.retry;
+	textState.retry                 = false;
+	peer.udpPending                 = last ? ACK_TIMEOUT : 5000U;
+	peer.arsPending                 = false;
+	reply.messageID                 = textState.txID;
+	reply.units                     = textState.queued.size();
+	reply.fragment                  = textState.part;
+	reply.last                      = last;
+	if (last) {
+		textState.packet.clear();
+		textState.queued.clear();
+		textState.expiry    = 0U;
+		textState.ackWindow = 20000U;
+	}
+	return true;
+}
+
+CP25FNE::Event CP25FNE::probe(unsigned int id, CP25NID& nid, Reply& reply)
+{
+	reply = Reply{};
+	if (!id || id != dueProbe())
+		return Event::NONE;
+	Peer& peer                             = m_peers.at(id);
+	peer.probeWindow                       = 0U;
+	static const unsigned char available[] = {0U, 3U, 0xF0U, 0U, 3U};
+	CP25UDP udp{SERVER, peer.ip, TMS_PORT, TMS_PORT, available, sizeof(available)};
+	const bool sendingText = peer.tmsReady && peer.text.expiry;
+	if (!(sendingText ? sendText(id, peer, nid, reply) : sendUDP(id, nid, udp, reply)))
+		return Event::NONE;
+	// This datagram starts a new transmission after the registration burst.
+	// Give the receiver two complete sync/NID opportunities before the PDU.
+	constexpr unsigned int term = P25_TERM_FRAME_LENGTH_BYTES;
+	const unsigned int capacity =
+	    reply.length <= P25_LDU_FRAME_LENGTH_BYTES ? P25_LDU_FRAME_LENGTH_BYTES : sizeof(reply.air);
+	for (unsigned int i = 0U; i < 2U && reply.length + term <= capacity; ++i) {
+		::memmove(reply.air + term, reply.air, reply.length);
+		::memset(reply.air, 0, term);
+		preamble(reply.air, nid, P25_DUID_TERM, term);
+		reply.length += term;
+	}
+	if (sendingText)
+		return Event::TEXT_SENT;
+	reply.udp      = udp;
+	peer.tmsWindow = 15000U;
+	return Event::UDP_SENT;
+}
+
+bool CP25FNE::localDestination(unsigned int ip) const
+{
+	if (m_link && ip == 0xD0000021U)
+		return true;
+	if (ip == SERVER || (m_echo && ip == 0xD0000021U))
+		return true;
+	if (m_route || m_link) {
+		for (const auto& pair : m_peers) {
+			const auto& peer = pair.second;
+			if (pair.first != 2U && peer.lease && !peer.recovering && (peer.tmsReady || m_link) && peer.ip == ip)
+				return true;
+		}
+	}
+	return false;
+}
+
+CP25FNE::Event CP25FNE::receiveFragment(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply)
+{
+	auto& rx                  = peer.text.rx;
+	const unsigned int header = pdu.header()[8U];
+	const unsigned int fsn    = header & 7U;
+	const bool last           = (header & 8U) != 0U;
+	reply.fragment            = fsn;
+	reply.last                = last;
+	const unsigned int n      = pdu.size();
+	if (!n || (!last && fsn == 7U))
+		return Event::UDP_BAD;
+	const bool duplicate = rx.window && header == rx.header && rx.mfid == pdu.mfid() &&
+	                       rx.data.size() - rx.offset == n && !::memcmp(rx.data.data() + rx.offset, pdu.data(), n);
+	if (!duplicate) {
+		if (!fsn) {
+			CP25UDP envelope;
+			const unsigned int total = envelope.inspectHeader(pdu.data(), n);
+			if (total <= n || total > MAX_TEXT_PACKET || envelope.sport != TMS_PORT || envelope.dport != TMS_PORT)
+				return Event::UDP_BAD;
+			if (envelope.src != peer.ip || envelope.src == envelope.dst || !localDestination(envelope.dst))
+				return Event::UDP_WRONG_ADDRESS;
+			rx       = Assembly{};
+			rx.total = total;
+			rx.mfid  = pdu.mfid();
+			rx.data.reserve(total);
+		} else if (!rx.window || rx.mfid != pdu.mfid() || (header & 0x80U) || (rx.header & 8U) ||
+		           fsn != (rx.header & 7U) + 1U || pdu.sequence() != (((rx.header >> 4) + 1U) & 7U)) {
+			return Event::UDP_BAD;
+		}
+		const unsigned int end = rx.data.size() + n;
+		if (end > rx.total || last != (end == rx.total))
+			return Event::UDP_BAD;
+		rx.header = header;
+		rx.offset = rx.data.size();
+		rx.data.insert(rx.data.end(), pdu.data(), pdu.data() + n);
+		rx.window = 10000U;
+	}
+	if (!last) {
+		encodeResponse(reply, nid, pdu, false, 0U);
+		return Event::FRAGMENT_ACK;
+	}
+	if (!reply.udp.decode(rx.data.data(), rx.total))
+		return Event::UDP_BAD;
+	if (m_link)
+		return forward(peer, pdu, nid, reply, rx.data.data(), rx.total);
+	return receiveText(peer, pdu, nid, reply);
+}
+
+CP25FNE::Event CP25FNE::receiveText(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply)
+{
+	TextState& textState = peer.text;
+	const auto& udp      = reply.udp;
+	if (udp.dst == SERVER && textState.ackWindow && P25TMS::isAck(udp.payload, udp.size, textState.txID)) {
+		encodeResponse(reply, nid, pdu, false, 0U);
+		reply.messageID = textState.txID;
+		if (textState.delivered)
+			return Event::TEXT_REPEAT;
+		textState.delivered = true;
+		return Event::TEXT_ACK;
+	}
+	P25TMS::Message msg;
+	if (!P25TMS::decode(udp.payload, udp.size, msg))
+		return Event::TEXT_INVALID;
+	reply.messageID           = msg.sequence;
+	reply.units               = static_cast<unsigned int>(msg.text.size());
+	const bool echo           = msg.address == 2U;
+	const unsigned int target = echo ? pdu.llid() : msg.address;
+	const unsigned int dst    = registeredIP(target) ? m_peers.at(target).ip : 0U;
+	if (echo ? (!m_echo || (udp.dst != SERVER && udp.dst != 0xD0000021U))
+	         : (!m_route || target == pdu.llid() || pdu.llid() == 2U || !dst || dst == SERVER || dst == 0xD0000021U ||
+	            (udp.dst != SERVER && udp.dst != dst)))
+		return Event::TEXT_INVALID;
+	auto& recipient = m_peers.at(target);
+	if (!recipient.tmsReady)
+		return Event::TEXT_INVALID;
+	const bool repeat = textState.rxWindow && textState.rxID == msg.sequence && textState.rxTarget == target &&
+	                    textState.lastRx == msg.text;
+	const bool wantsAck = (msg.operation & 0x40U) != 0U;
+	if ((!repeat && recipient.text.expiry) || (wantsAck && (peer.udpPending || !textState.packet.empty())))
+		return Event::UDP_RX;
+	encodeResponse(reply, nid, pdu, false, 0U);
+	if (wantsAck) {
+		// 63 bytes of link ACK followed by 135 bytes of confirmed TMS ACK.
+		const unsigned char body[] = {0U, 3U, static_cast<unsigned char>(0x9FU | (msg.operation & 0x20U)), 0U,
+		                              static_cast<unsigned char>(msg.sequence)};
+		const CP25UDP ack{SERVER, peer.ip, TMS_PORT, TMS_PORT, body, sizeof(body)};
+		Reply tail;
+		if (!sendUDP(pdu.llid(), nid, ack, tail) || reply.length + tail.length > sizeof(reply.air)) {
+			reply.length = 0U;
+			return Event::NONE;
+		}
+		::memcpy(reply.air + reply.length, tail.air, tail.length);
+		reply.length += tail.length;
+	}
+	if (repeat)
+		return Event::TEXT_REPEAT;
+	textState.lastRx   = msg.text;
+	textState.rxID     = msg.sequence;
+	textState.rxTarget = target;
+	textState.rxWindow = 30000U;
+	recipient.text.queued.swap(msg.text);
+	recipient.text.sender = echo ? 2U : pdu.llid();
+	recipient.text.delay  = 2800U;
+	recipient.text.expiry = 35000U;
+	reply.target          = target;
+	return echo ? Event::TEXT_RX : Event::TEXT_ROUTED;
+}
+
+CP25FNE::Event CP25FNE::receiveARS(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply)
+{
+	const unsigned int id = pdu.llid();
+	const CP25UDP& udp    = reply.udp;
+	for (const auto& pair : m_peers) {
+		const Peer& other = pair.second;
+		if (pair.first != id && (other.lease || other.pending) && other.ip == udp.src)
+			return Event::CONFLICT;
+	}
+	if (m_link) {
+		if (!m_link->connected())
+			return Event::NONE;
+		if (peer.ip != udp.src) {
+			peer.ip = udp.src;
+			if (!reportAddress(id, peer, true))
+				return Event::NONE;
+		}
+		peer.assignedIP = false;
+		peer.arsDelay   = 1000U;
+		peer.arsReady   = false;
+		peer.text       = TextState{};
+		return forward(peer, pdu, nid, reply, pdu.data(), pdu.size());
+	}
+	// Link ACK and service reply in a single modem write. The
+	// synchronized service PDU has its own N(S), independent of RX.
+	static const unsigned char success[] = {0U, 2U, 0xBFU, 1U};
+	const CP25UDP response{SERVER, udp.src, ARS_PORT, ARS_PORT, success, sizeof(success)};
+	unsigned char packet[32U];
+	const auto* ip            = pdu.data();
+	const uint16_t ident      = uint16_t(((ip[4U] << 8) | ip[5U]) + 1U);
+	const unsigned int size   = response.encode(packet, sizeof(packet), ident);
+	unsigned char header[12U] = {0x76U, 0xC4U};
+	put32(header + 2U, id);
+	header[8U] = 0x88U;
+	encodeResponse(reply, nid, pdu, false, 0U);
+	if (!size || !appendUDP(peer, reply, nid, header, packet, size)) {
+		reply.length = 0U;
+		return Event::NONE;
+	}
+	peer.ip          = udp.src;
+	peer.assignedIP  = false;
+	peer.arsDelay    = 1000U;
+	peer.arsPending  = true;
+	peer.udpNS       = 0U;
+	peer.next        = 1U;
+	peer.udpPending  = ACK_TIMEOUT;
+	peer.probeWindow = peer.tmsWindow = 0U;
+	peer.tmsReady                     = false;
+	peer.text                         = TextState{};
+	return Event::ARS_SENT;
+}
+
+CP25FNE::Event CP25FNE::receiveIP(Peer& peer, const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply)
+{
+	const unsigned int id = pdu.llid();
+	const bool confirmed  = pdu.format() == P25_PDU_FORMAT_CONFIRMED;
+	if (confirmed)
+		peer.inbound = CP25PDU::Repair{};
+	reply.ns         = pdu.sequence();
+	reply.expectedIP = peer.ip;
+	if (confirmed && (pdu.header()[8U] & 0x0FU) != 8U) {
+		if (!canSend || (m_link ? (!peer.arsReady || !m_link->connected()) : (!(m_echo || m_route) || !peer.tmsReady)))
+			return Event::NONE;
+		return receiveFragment(peer, pdu, nid, reply);
+	}
+	CP25UDP& udp = reply.udp;
+	if (!udp.decode(pdu.data(), pdu.size()))
+		return Event::UDP_BAD;
+	const bool ars    = (m_ars || m_link) && confirmed && udp.sport == ARS_PORT && udp.dport == ARS_PORT;
+	const char* error = ars ? arsError(udp, id) : nullptr;
+	if (ars)
+		reply.arsStatus = error ? error : "device";
+	// Only a zero-address CONNECT may switch from the local fallback
+	// to the exact Motorola auto-address derived from this same LLID.
+	const bool autoIP =
+	    ars && !error && peer.assignedIP && (!m_firstIP || m_motorola) && udp.src == (0xD0000001U | (id << 4));
+	const bool text = (m_echo || m_route) && peer.tmsReady && confirmed && udp.sport == TMS_PORT &&
+	                  udp.dport == TMS_PORT && udp.size != 4U;
+
+	// Validate both endpoints before forwarding the datagram.
+	const bool local = udp.dst == SERVER || ((text || (m_link && !ars)) && localDestination(udp.dst));
+	if ((udp.src != peer.ip && !autoIP) || !local || udp.src == udp.dst)
+		return Event::UDP_WRONG_ADDRESS;
+	if (peer.recovering) {
+		if (!canSend || !peer.tmsWindow || !confirmed || udp.dst != SERVER || udp.sport != TMS_PORT ||
+		    udp.dport != TMS_PORT || udp.size != 4U || udp.payload[0U] || udp.payload[1U] != 2U ||
+		    (udp.payload[2U] & 31U) != 31U || udp.payload[3U])
+			return Event::NONE;
+		const auto result = forward(peer, pdu, nid, reply, pdu.data(), pdu.size());
+		if (result == Event::GATEWAY_RX) {
+			peer.recovering = false;
+			peer.arsReady   = true;
+		}
+		return result;
+	}
+	if (m_link && !ars) {
+		const bool report = udp.sport == LRRP_PORT && udp.dport == LRRP_PORT && udp.dst == SERVER && udp.size >= 2U &&
+		                    udp.payload[0U] == 0x07U && udp.payload[1U] + 2U == udp.size;
+		if (!canSend || !confirmed || !peer.arsReady || (!report && (udp.sport != TMS_PORT || udp.dport != TMS_PORT)))
+			return Event::NONE;
+		return forward(peer, pdu, nid, reply, pdu.data(), pdu.size());
+	}
+	if (text && canSend)
+		return receiveText(peer, pdu, nid, reply);
+	if (ars) {
+		if (error != nullptr)
+			return Event::ARS_INVALID;
+		if (!canSend || peer.arsDelay || (peer.udpPending && !peer.arsPending))
+			return Event::UDP_RX;
+
+		return receiveARS(peer, pdu, nid, reply);
+	}
+
+	// Embedded service probe. A link ACK alone does not establish TMS readiness.
+	if (!peer.tmsWindow || !confirmed || udp.sport != TMS_PORT || udp.dport != TMS_PORT || udp.size != 4U ||
+	    udp.payload[0U] != 0U || udp.payload[1U] != 2U || (udp.payload[2U] & 0x1FU) != 0x1FU || udp.payload[3U] != 0U ||
+	    !canSend)
+		return Event::UDP_RX;
+	if (peer.tmsReady && peer.tmsNS != reply.ns)
+		return Event::UDP_RX;
+	encodeResponse(reply, nid, pdu, false, 0U);
+	if (peer.tmsReady)
+		return Event::TMS_REPEAT;
+	peer.tmsReady = true;
+	peer.tmsNS    = reply.ns;
+	if (m_echo)
+		queueText(id, m_greeting);
+	return Event::TMS_ACK;
+}
+
 CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply)
 {
 	reply                 = Reply{};
@@ -775,6 +1163,9 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 
 		return receiveAcceptResponse(peer, pdu, reply);
 	}
+
+	if (peer.lease && pdu.isIP())
+		return receiveIP(peer, pdu, nid, canSend, reply);
 
 	// Explicit registration traffic takes precedence over a saved snapshot.
 	if (pdu.isDisconnect()) {

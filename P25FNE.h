@@ -81,7 +81,10 @@ public:
 	Event process(const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
 	unsigned int registeredIP(unsigned int id) const;
 	unsigned int reservedIP(unsigned int id) const;
+	unsigned int dueProbe() const;
+	Event probe(unsigned int id, CP25NID& nid, Reply& reply);
 	bool sendUDP(unsigned int id, CP25NID& nid, const CP25UDP& udp, Reply& reply);
+	bool queueText(unsigned int id, const std::u16string& text);
 
 private:
 	struct Assembly {
@@ -147,6 +150,7 @@ private:
 		unsigned int tmsNS          = 0U;
 		TextState text;
 	};
+	Event receiveFragment(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply);
 	Event forward(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply, const unsigned char* ip,
 	              unsigned int size);
 	void status(unsigned int id, Peer& peer, unsigned int result);
@@ -157,20 +161,25 @@ private:
 	Event receiveDisconnect(Peer& peer, const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
 	Event receiveAcceptResponse(Peer& peer, const CP25PDU& pdu, Reply& reply);
 	Event receiveUDPResponse(Peer& peer, const CP25PDU& pdu, Reply& reply);
+	Event receiveARS(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply);
+	Event receiveIP(Peer& peer, const CP25PDU& pdu, CP25NID& nid, bool canSend, Reply& reply);
 
 	void release(unsigned int id, Peer& peer);
 	CP25DataNetwork* m_link      = nullptr;
 	unsigned int m_session       = 0U;
 	bool m_firstSnapshot         = true;
 	unsigned int m_restoreWindow = 0U;
-	bool m_tmsProbe              = false;
-	bool m_ars                   = false;
-	bool m_echo                  = false;
-	bool m_route                 = false;
-	bool m_singlePDU             = false;
-	std::u16string m_greeting    = u"P25 TEST";
-	unsigned int m_nextTextID    = 1U;
-	uint16_t m_ident             = 0x5177U;
+	bool sendText(unsigned int id, Peer& peer, CP25NID& nid, Reply& reply);
+	bool localDestination(unsigned int ip) const;
+	Event receiveText(Peer& peer, const CP25PDU& pdu, CP25NID& nid, Reply& reply);
+	bool m_tmsProbe           = false;
+	bool m_ars                = false;
+	bool m_echo               = false;
+	bool m_route              = false;
+	bool m_singlePDU          = false;
+	std::u16string m_greeting = u"P25 TEST";
+	unsigned int m_nextTextID = 1U;
+	uint16_t m_ident          = 0x5177U;
 	std::map<unsigned int, Peer> m_peers;
 	// Reservations survive disconnects and reset. Peer::ip is the observed RF address.
 	std::vector<unsigned int> m_order;
