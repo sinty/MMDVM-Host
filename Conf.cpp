@@ -903,6 +903,8 @@ bool CConf::read()
 			}
 			else if (::strcmp(key, "FNEIds") == 0)
 				m_p25FNEIds = value;
+			else if (::strcmp(key, "FNEStatusTarget") == 0)
+				m_p25FNEStatusTarget = value;
 			else if (::strcmp(key, "FNEIPPool") == 0)
 				m_p25FNEIPPool = value;
 			else if (::strcmp(key, "FNEIPMotorola") == 0)
@@ -1792,6 +1794,11 @@ std::vector<unsigned int> CConf::getP25WhiteList() const
 std::string CConf::getP25FNEIds() const
 {
 	return m_p25FNEIds;
+}
+
+std::string CConf::getP25FNEStatusTarget() const
+{
+	return m_p25FNEStatusTarget;
 }
 
 std::string CConf::getP25FNEIPPool() const

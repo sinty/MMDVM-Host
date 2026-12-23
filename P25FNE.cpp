@@ -1182,6 +1182,11 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 	return Event::NONE;
 }
 
+bool CP25FNE::permits(unsigned int id) const
+{
+	return m_peers.count(id) != 0U;
+}
+
 bool CP25FNE::external() const
 {
 	return m_link != nullptr;

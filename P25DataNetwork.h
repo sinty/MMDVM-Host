@@ -28,8 +28,12 @@ public:
 		SNAPSHOT,
 		RESTORE,
 		FINISH,
-		IP_POOL
+		IP_POOL,
+		RADIO_STATUS,
+		STATUS_QUERY
 	};
+	// A Status Query response uses flag 2 without a UDP transaction.
+	static constexpr unsigned int QUERY_RESPONSE = 2U;
 	static constexpr unsigned int RF_ALIAS = 4U;
 	enum Result {
 		QUEUED = 1U,

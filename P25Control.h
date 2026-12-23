@@ -61,7 +61,8 @@ public:
 
 	void enable(bool enabled);
 	void configureFNE(const std::string& ids, bool tmsProbe = false, bool ars = false, bool echo = false,
-		bool route = false, bool singlePDU = false, const std::string& pool = "", bool motorola = false);
+		bool route = false, bool singlePDU = false, const std::string& pool = "", bool motorola = false,
+		const std::string& statusTarget = "");
 
 private:
 	unsigned int               m_nac;
@@ -70,6 +71,11 @@ private:
 	std::vector<unsigned int>  m_whiteList;
 
 	bool isAllowed(unsigned int srcId) const;
+	unsigned int               m_statusTarget = 0U;
+	unsigned int               m_queryRadio = 0U;
+	unsigned int               m_queryRequest = 0U;
+	unsigned int               m_queryWindow = 0U;
+	unsigned int               m_queryCooldown = 0U;
 	bool                       m_uidOverride;
 	bool                       m_remoteGateway;
 	CP25Network*               m_network;
@@ -140,6 +146,9 @@ private:
 
 	bool receivePDU(const unsigned char* data, unsigned int length);
 	void resetPDU();
+	void requestStatus(const CP25DataNetwork::Frame& packet);
+	bool handleStatus();
+	void reportStatus(unsigned int flags);
 	void reportPDU();
 	void handleDataNetwork(unsigned int ms);
 	bool queueFNE(unsigned int id, const CP25FNE::Reply& reply);

@@ -10,6 +10,16 @@ The single-PDU length sweep checks 1 through 200 UTF-16 units. Each RF burst is 
 
 With SelfOnly enabled, a second station needs both WhiteList and FNEIds for registration replies. The modem queue test checks each filter independently and verifies that listen-only mode suppresses replies even when both allow the station.
 
+The conventional Status Update test feeds synthetic TSDUs to the modem input. For codes 1, 2 and 1 it decodes the queued response, checks its NID and CRC, and compares the ACK fields with the expected dispatch and radio addresses. The test also feeds the ACK back into the input to check that it produces no reply. Missing configuration, a different target, invalid frames, access restrictions, simplex, remote gateway, listen-only mode and a pending transmission must all suppress the response.
+
+To opt in, set `FNEStatusTarget` under `[P25]` to the decimal dispatch address used by the radios for Status Updates. The default is empty. The sender must be listed in `FNEIds`. A status acknowledgement confirms RF reception only. It does not indicate delivery to a dispatch application or acknowledgement by an operator.
+
+On Unix the same test opens a loopback P25D connection. After HELLO and SNAPSHOT it checks operation 15 (RADIO_STATUS) without an IP registration. The sender ID is in the header, with zero session, request and IP. The payload is the user status byte, unit status byte and three-byte big-endian dispatch address. A flag of 1 means the host queued the ACK. A busy queue produces a separate reception with flag 0. Operation 7 remains the result of a UDP transmission.
+
+With a configured dispatch address, a duplex host advertises P25D operation 16 after SNAPSHOT using zero header fields and a three-byte dispatch address. A command has a radio ID, a nonzero request number and no payload. The host reports queued (1), busy (4) or invalid (5). A matching STS_Q_RSP within eight seconds is returned once with flag 2 and the same five payload bytes as operation 15. The radio protocol does not carry the P25D request number. The host enforces a 15-second cooldown and does not retry.
+
+The loopback test decodes the outbound 0x1A block and checks its checksum and both addresses. An ordinary 0x18 update can still be acknowledged during a query. Only an addressed 0x19 response completes it. Unsolicited, corrupt, late, duplicate and wrong-target responses produce no new transmission.
+
 Pool tests decode the actual ACCEPT, exercise malformed ranges, capacity, explicit IP conflicts, expiry and strict registration. The loopback test checks IP_POOL ordering, the RF alias flag, checksums of translated ARS and TMS datagrams and RESTORE after a new host snapshot. Legacy registration vectors must keep passing when the pool is omitted.
 
 `P25PDUVectors.bin` contains 181 synthetic 216-byte modem frames without serial framing or RSSI. The test passes sync flags separately. Physical sync and NID are placeholders in the generated boundary cases. The control test sets the NID before injecting such a frame.

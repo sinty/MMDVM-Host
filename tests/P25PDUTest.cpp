@@ -7,6 +7,7 @@
 #include "CRC.h"
 #include "P25Trellis.h"
 #include "P25Utils.h"
+#include "Sync.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -157,6 +158,191 @@ void checkAir(const unsigned char* air, const Frame& reference, unsigned int len
 	}
 	for (unsigned int i = 8U; i < length; i += 9U)
 		assert((air[i] & 3U) == ((i / 9U) % 2U == 0U ? 3U : 2U));
+}
+
+static void checkStatusAck()
+{
+	CDMRLookup lookup("", 0U);
+	CRSSIInterpolator rssi;
+	CP25NID nid(0x293U);
+	CP25Trellis trellis;
+	unsigned char request[P25_TSDU_FRAME_LENGTH_BYTES + 2U] = {TAG_DATA, 1U};
+	unsigned char response[P25_LDU_FRAME_LENGTH_BYTES + 4U] = {};
+	unsigned char block[12U]                                = {0x98, 0, 1, 0, 0, 0, 42, 1, 2, 3};
+	auto send = [&](CP25Control& ctl, bool corrupt = false, unsigned int size = sizeof(request)) {
+		unsigned char bits[25U] = {};
+		CSync::addP25Sync(request + 2U);
+		nid.encode(request + 2U, P25_DUID_TSDU);
+		CCRC::addCCITT162(block, sizeof(block));
+		if (corrupt)
+			block[11U] ^= 1U;
+		trellis.encode12(block, bits);
+		CP25Utils::encode(bits, request + 2U, 114U, 318U);
+		return ctl.writeModem(request, size);
+	};
+	auto configure = [](CP25Control& ctl, const std::string& ids, const std::string& target) {
+		ctl.configureFNE(ids, false, false, false, false, false, "", false, target);
+	};
+	CP25Control ctl(0x293U, 66051U, true, true, nullptr, 120U, true, &lookup, false, false, nullptr, &rssi);
+	ctl.configureFNE("66051");
+	assert(!send(ctl)); // no dispatch address configured
+	configure(ctl, "66052", "42");
+	assert(!send(ctl)); // absent from FNEIds
+	configure(ctl, "66051,66052", "42");
+	block[9U] = 4U;
+	assert(!send(ctl)); // excluded by SelfOnly
+	block[9U] = 3U;
+	block[6U] = 43U;
+	assert(!send(ctl));
+	block[6U] = 42U;
+	block[0U] = 0xD8U;
+	assert(!send(ctl)); // protected
+	block[0U] = 0x18U;
+	assert(!send(ctl)); // not the last block
+	block[0U] = 0x98U;
+	block[1U] = 0x90U;
+	assert(!send(ctl)); // vendor opcode
+	block[1U] = 0U;
+	assert(!send(ctl, true));
+	assert(!send(ctl, false, 21U));
+	request[1U] = 0U;
+	assert(!send(ctl));
+	request[1U]  = 1U;
+	g_listenOnly = true;
+	assert(!send(ctl));
+	g_listenOnly = false;
+	assert(!ctl.readModem(response));
+	for (bool remote : {false, true}) {
+		CP25Control disabled(0x293U, 66051U, true, true, nullptr, 120U, remote, &lookup, remote, false, nullptr, &rssi);
+		configure(disabled, "66051", "42");
+		assert(!send(disabled) && !disabled.readModem(response));
+	}
+	request[0U] = TAG_EOT;
+	assert(!send(ctl) && !ctl.readModem(response));
+#if !defined(_WIN32)
+	// Use a real local P25D stream with no IP registration.
+	int listener         = ::socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in addr     = {};
+	addr.sin_family      = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t len        = sizeof(addr);
+	assert(listener >= 0 && !::bind(listener, reinterpret_cast<sockaddr*>(&addr), len));
+	assert(!::listen(listener, 1) && !::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len));
+	ctl.enableDataGateway(ntohs(addr.sin_port));
+	for (int i = 0; i < 10; ++i) {
+		ctl.clock(1U);
+		::usleep(1000);
+	}
+	timeval timeout{2, 0};
+	assert(!::setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+	int client = ::accept(listener, nullptr, nullptr);
+	assert(client >= 0 && !::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+	auto checkEvent = [&](unsigned char op, unsigned char flags, unsigned char code) {
+		unsigned char b[33U]    = {};
+		const unsigned int size = op == 15U ? 33U : 28U;
+		assert(::recv(client, b, size, MSG_WAITALL) == int(size));
+		assert(b[3] == size - 4U && b[9] == op && b[10] == flags);
+		if (op == 15U) {
+			assert(b[12] == 0 && b[13] == 1 && b[14] == 2 && b[15] == 3);
+			for (unsigned int i = 16; i < 28; ++i)
+				assert(!b[i]);
+			assert(b[28] == code && !b[29] && !b[30] && !b[31] && b[32] == 42);
+		}
+	};
+	checkEvent(1U, 0U, 0U);
+	checkEvent(11U, 1U, 0U);
+	unsigned char capability[31U] = {};
+	assert(::recv(client, capability, sizeof(capability), MSG_WAITALL) == int(sizeof(capability)));
+	assert(capability[3] == 27 && capability[9] == 16 && capability[30] == 42);
+	for (unsigned int i = 10; i < 30; ++i)
+		assert(!capability[i]);
+#endif
+	for (unsigned char code : {1U, 2U, 1U}) {
+		request[0U] = code == 1U ? TAG_HEADER : TAG_DATA;
+		block[2U]   = code;
+		assert(send(ctl));
+		assert(!send(ctl)); // a response is still queued
+		assert(ctl.readModem(response) == sizeof(request));
+		assert(response[0U] == TAG_DATA && response[1U] == 0U);
+		assert(nid.decode(response + 2U) && nid.getDUID() == P25_DUID_TSDU);
+		unsigned char bits[25U] = {}, ack[12U] = {};
+		CP25Utils::decode(response + 2U, bits, 114U, 318U);
+		assert(trellis.decode12(bits, ack) && CCRC::checkCCITT162(ack, sizeof(ack)));
+		const unsigned char expected[] = {0xA0, 0, 0x98, 0, 0, 0, 42, 1, 2, 3};
+		assert(std::memcmp(expected, ack, sizeof(expected)) == 0);
+		response[1U] = 1U;
+		assert(ctl.writeModem(response, sizeof(request)));
+		assert(!ctl.readModem(response)); // no ACK loop
+		ctl.clock(1U);
+#if !defined(_WIN32)
+		checkEvent(15U, 1U, code);
+		checkEvent(15U, 0U, code);
+#endif
+		for (unsigned int i = 0; i < 60U; ++i) {
+			ctl.clock(100U);
+			assert(!ctl.readModem(response));
+		}
+	}
+#if !defined(_WIN32)
+	// Send a query on the loopback connection and independently decode its
+	// RF bytes. The IP service is deliberately not registered.
+	auto query = [&](unsigned char req, unsigned char result, unsigned char radio = 3U, unsigned char extra = 0U) {
+		unsigned char b[28U] = {0, 0, 0, 24,    'P', '2', '5', 'D', 1, 16, extra, 0,
+		                        0, 1, 2, radio, 0,   0,   0,   0,   0, 0,  0,     req};
+		assert(::send(client, b, sizeof(b), 0) == int(sizeof(b)));
+		for (int i = 0; i < 12; ++i) {
+			ctl.clock(1U);
+			::usleep(1000);
+		}
+		unsigned char reply[28U] = {};
+		assert(::recv(client, reply, sizeof(reply), MSG_WAITALL) == int(sizeof(reply)));
+		b[10] = result;
+		assert(!std::memcmp(b, reply, sizeof(b)));
+	};
+	block[0] = 0x99;
+	assert(!send(ctl)); // unsolicited STS_Q_RSP
+	query(1, 5, 4);     // SelfOnly
+	query(2, 5, 3, 1);  // malformed
+	g_listenOnly = true;
+	query(3, 5);
+	g_listenOnly = false;
+	assert(!ctl.readModem(response));
+	query(4, 1);
+	assert(ctl.readModem(response) == sizeof(request));
+	assert(response[0] == TAG_DATA && !response[1] && nid.decode(response + 2) && nid.getDUID() == P25_DUID_TSDU);
+	unsigned char raw[25U] = {}, decoded[12U] = {};
+	CP25Utils::decode(response + 2U, raw, 114U, 318U);
+	assert(trellis.decode12(raw, decoded) && CCRC::checkCCITT162(decoded, sizeof(decoded)));
+	const unsigned char expectedQuery[] = {0x9A, 0, 0, 0, 1, 2, 3, 0, 0, 42};
+	assert(!std::memcmp(expectedQuery, decoded, sizeof(expectedQuery)));
+	query(5, 4); // cooldown
+	block[6] = 43;
+	assert(!send(ctl));
+	block[6] = 42;
+	assert(!send(ctl, true));
+	block[0] = 0x98;
+	assert(send(ctl) && ctl.readModem(response) == sizeof(request)); // update, still waiting
+	ctl.clock(1U);
+	checkEvent(15U, 1U, 1U);
+	block[0] = 0x99;
+	block[2] = 2;
+	block[3] = 9;
+	assert(send(ctl) && !ctl.readModem(response));
+	assert(!send(ctl)); // duplicate response
+	ctl.clock(1U);
+	unsigned char reply[33U] = {};
+	assert(::recv(client, reply, sizeof(reply), MSG_WAITALL) == int(sizeof(reply)));
+	const unsigned char expectedReply[] = {0, 0, 0, 29, 'P', '2', '5', 'D', 1, 16, 2, 0, 0, 1, 2, 3, 0,
+	                                       0, 0, 0, 0,  0,   0,   4,   0,   0, 0,  0, 2, 9, 0, 0, 42};
+	assert(!std::memcmp(reply, expectedReply, sizeof(reply)));
+	ctl.clock(15000U);
+	query(6, 1);
+	assert(ctl.readModem(response) == sizeof(request));
+	ctl.clock(8001U);
+	assert(!send(ctl) && !ctl.readModem(response)); // late, no retries
+	::close(client);
+	::close(listener);
+#endif
 }
 
 // The synthetic vectors are stored in wire order. Each scenario consumes
@@ -1320,6 +1506,7 @@ void CP25PacketTests::run()
 
 int main()
 {
+	checkStatusAck();
 	CP25PacketTests tests;
 	tests.run();
 	assert(std::fgetc(stdin) == EOF);

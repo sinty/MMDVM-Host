@@ -195,6 +195,7 @@ public:
 	bool         getP25SelfOnly() const;
 	std::vector<unsigned int> getP25WhiteList() const;
 	std::string  getP25FNEIds() const;
+	std::string  getP25FNEStatusTarget() const;
 	std::string  getP25FNEIPPool() const;
 	bool         getP25FNEIPMotorola() const;
 	bool         getP25DataEnabled() const;
@@ -519,6 +520,7 @@ private:
 	bool         m_p25SelfOnly;
 	std::vector<unsigned int> m_p25WhiteList;
 	std::string  m_p25FNEIds;
+	std::string  m_p25FNEStatusTarget;
 	std::string  m_p25FNEIPPool;
 	bool         m_p25FNEIPMotorola = false;
 	bool         m_p25FNETMSProbe = false;

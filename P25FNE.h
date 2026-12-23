@@ -71,6 +71,7 @@ public:
 	void setSinglePDU(bool enabled);
 	void attach(CP25DataNetwork* link);
 	bool external() const;
+	bool permits(unsigned int id) const;
 	void snapshot();
 	bool restore(const CP25DataNetwork::Frame& packet);
 	bool finish(const CP25DataNetwork::Frame& packet);
