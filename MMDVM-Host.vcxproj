@@ -223,6 +223,8 @@
     <ClInclude Include="P25LowSpeedData.h" />
     <ClInclude Include="P25Network.h" />
     <ClInclude Include="P25NID.h" />
+    <ClInclude Include="P25TMS.h" />
+    <ClInclude Include="P25UDP.h" />
     <ClInclude Include="P25PDU.h" />
     <ClInclude Include="P25Trellis.h" />
     <ClInclude Include="P25Utils.h" />
@@ -316,6 +318,8 @@
     <ClCompile Include="P25LowSpeedData.cpp" />
     <ClCompile Include="P25Network.cpp" />
     <ClCompile Include="P25NID.cpp" />
+    <ClCompile Include="P25TMS.cpp" />
+    <ClCompile Include="P25UDP.cpp" />
     <ClCompile Include="P25PDU.cpp" />
     <ClCompile Include="P25Trellis.cpp" />
     <ClCompile Include="P25Utils.cpp" />
