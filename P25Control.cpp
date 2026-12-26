@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -435,12 +436,26 @@ bool CP25Control::writeModem(unsigned char* data, unsigned int len)
 			return true;
 		}
 	} else if (duid == P25_DUID_TSDU) {
+		// MMDVM_HS delivers standalone TSDUs through MMDVM_P25_HDR.
+		if (!valid || !sync || (data[0U] != TAG_HEADER && data[0U] != TAG_DATA) ||
+		    len < P25_TSDU_FRAME_LENGTH_BYTES + 2U ||
+		    m_rfState != RPT_RF_STATE::LISTENING)
+			return false;
 		bool ret = m_rfData.decodeTSDU(data + 2U);
 		if (!ret) {
 			m_lastDUID = duid;
 			return false;
 		}
 	
+		if (m_rfData.getLCF() == P25_LCF_TSBK_STS_UPDT || m_rfData.getLCF() == P25_LCF_TSBK_STS_Q_RSP)
+			return handleStatus();
+		if (m_rfData.getLCF() == P25_LCF_TSBK_STS_Q)
+			return false; // never repeat a query heard over RF
+		// Never repeat an acknowledgement of a Status Update.
+		if (m_rfData.getLCF() == P25_LCF_TSBK_ACK_RSP_FNE &&
+		    (m_rfData.getServiceType() & 0x3FU) == P25_LCF_TSBK_STS_UPDT)
+			return true;
+
 		bool           grp = m_rfData.getLCF() == P25_LCF_GROUP;
 		unsigned int dstId = m_rfData.getDstId();
 		std::string source = m_lookup->find(m_rfData.getSrcId());
@@ -679,13 +694,124 @@ bool CP25Control::receivePDU(const unsigned char* data, unsigned int length)
 }
 
 void CP25Control::configureFNE(const std::string& ids, bool tmsProbe, bool ars, bool echo, bool route, bool singlePDU,
-	const std::string& pool, bool motorola)
+	const std::string& pool, bool motorola, const std::string& statusTarget, bool arsRecovery, const std::string& terminal)
 {
+	m_statusTarget = 0U;
+	m_queryWindow = 0U;
+	if (!statusTarget.empty()) {
+		unsigned int target = 0U;
+		const auto end = statusTarget.data() + statusTarget.size();
+		const auto parsed = std::from_chars(statusTarget.data(), end, target);
+		if (parsed.ec == std::errc{} && parsed.ptr == end && target > 0U && target < 0xFFFFFFU &&
+		    statusTarget == std::to_string(target))
+			m_statusTarget = target;
+		else
+			LogWarning("P25, invalid FNEStatusTarget, status service disabled");
+	}
 	m_fne.setSinglePDU(singlePDU);
+	m_fne.setARSRecovery(arsRecovery);
 	if (!m_fne.configure(ids, tmsProbe, ars, echo, route, pool, motorola))
 		LogError("P25, invalid FNEIds or FNEIPPool, registration disabled");
 	else if (!pool.empty() && !ids.empty())
 		LogInfo("P25, FNE IP pool %s, Motorola RF alias %s", pool.c_str(), motorola ? "enabled" : "disabled");
+	if (!m_fne.setTerminal(terminal))
+		LogWarning("P25, invalid FNETerminal binding, terminal counters disabled");
+}
+
+void CP25Control::requestStatus(const CP25DataNetwork::Frame& packet)
+{
+	using Link = CP25DataNetwork;
+	const auto radio = packet.id;
+	auto result = [&](unsigned int flag) {
+		return m_dataLink.write(Link::STATUS_QUERY, radio, 0U, packet.request, 0U, flag);
+	};
+	if (!packet.request || packet.session || packet.ip || packet.flags || !packet.data.empty() ||
+	    !m_statusTarget || !radio || radio >= 0xFFFFFFU || radio == m_statusTarget ||
+	    !m_enabled || !allowFNE(radio) || !m_fne.permits(radio)) {
+		result(Link::INVALID);
+		return;
+	}
+	unsigned char frame[P25_TSDU_FRAME_LENGTH_BYTES + 2U] = { TAG_DATA, 0U };
+	if (m_queryCooldown || isBusy() || m_rfPDU.active() || !m_queue.isEmpty() ||
+	    m_queue.freeSpace() < sizeof(frame) + 1U || (m_rfTimeout.isRunning() && m_rfTimeout.hasExpired())) {
+		result(Link::BUSY);
+		return;
+	}
+	CP25Data query;
+	query.setLCF(P25_LCF_TSBK_STS_Q);
+	query.setMFId(0U);
+	query.setDstId(radio);
+	query.setSrcId(m_statusTarget);
+	CSync::addP25Sync(frame + 2U);
+	m_nid.encode(frame + 2U, P25_DUID_TSDU);
+	query.encodeTSDU(frame + 2U);
+	addBusyBits(frame + 2U, P25_TSDU_FRAME_LENGTH_BITS, true, false);
+	setBusyBits(frame + 2U, P25_SS0_START, true, true);
+	if (!result(Link::QUEUED))
+		return;
+	writeQueueRF(frame, sizeof(frame));
+	// No transaction number on RF. Allow just one outstanding query.
+	m_queryRadio = radio;
+	m_queryRequest = packet.request;
+	m_queryWindow = 8000U;
+	m_queryCooldown = 15000U;
+}
+
+bool CP25Control::handleStatus()
+{
+	const unsigned int radio = m_rfData.getSrcId();
+	const unsigned int target = m_rfData.getDstId();
+	if (!target || target == 0xFFFFFFU || target == radio || m_statusTarget != target ||
+	    !m_fne.permits(radio) || !allowFNE(radio))
+		return false;
+
+	unsigned char frame[P25_TSDU_FRAME_LENGTH_BYTES + 2U] = { TAG_DATA, 0U };
+	// Conventional status has no IP session. Report every valid reception
+	// independently of the UDP transaction STATUS and of the RF reply.
+	const bool response = m_rfData.getLCF() == P25_LCF_TSBK_STS_Q_RSP;
+	const auto report = [&](unsigned int flags) {
+		if (!m_dataLink.connected())
+			return;
+		const unsigned int code = m_rfData.getStatus();
+		const unsigned char fields[] = {
+			static_cast<unsigned char>(code >> 8), static_cast<unsigned char>(code),
+			static_cast<unsigned char>(target >> 16), static_cast<unsigned char>(target >> 8),
+			static_cast<unsigned char>(target)
+		};
+		const auto op = response ? CP25DataNetwork::STATUS_QUERY : CP25DataNetwork::RADIO_STATUS;
+		if (!m_dataLink.write(op, radio, 0U, response ? m_queryRequest : 0U, 0U, flags, fields, sizeof(fields)))
+			LogWarning("P25, failed to report radio status to gateway");
+	};
+	if (response) {
+		if (!m_queryWindow || m_queryRadio != radio || !m_dataLink.connected())
+			return false;
+		m_queryWindow = 0U;
+		report(2U); // STS_Q_RSP completes a query without generating an RF ACK
+		return true;
+	}
+	if (isBusy() || !m_queue.isEmpty() || m_queue.freeSpace() < sizeof(frame) + 1U ||
+	    (m_rfTimeout.isRunning() && m_rfTimeout.hasExpired())) {
+		report(0U);
+		return false;
+	}
+
+	CSync::addP25Sync(frame + 2U);
+	m_nid.encode(frame + 2U, P25_DUID_TSDU);
+	// ACK_RSP_FNE uses the additional information for the responding address
+	// (AIV=1, EX=0). The final 24 bits identify the radio being acknowledged.
+	CP25Data ack;
+	ack.setLCF(P25_LCF_TSBK_ACK_RSP_FNE);
+	ack.setMFId(0U);
+	ack.setServiceType(0x80U | P25_LCF_TSBK_STS_UPDT);
+	ack.setDstId(target);
+	ack.setSrcId(radio);
+	ack.encodeTSDU(frame + 2U);
+	addBusyBits(frame + 2U, P25_TSDU_FRAME_LENGTH_BITS, true, false);
+	setBusyBits(frame + 2U, P25_SS0_START, true, true);
+	writeQueueRF(frame, sizeof(frame));
+	report(1U);
+	LogMessage("P25, status %04X from %u to %u, ACK queued", m_rfData.getStatus(), radio, target);
+	return true;
 }
 
 bool CP25Control::allowFNE(unsigned int id) const
@@ -698,7 +824,9 @@ void CP25Control::handleFNE()
 	const unsigned int id = m_rfPDU.llid();
 	if (!allowFNE(id))
 		return;
-	if (m_fne.external() && m_rfPDU.isConnect() && (!m_lookup || !m_lookup->exists(id))) {
+	if (m_fne.external() && (m_rfPDU.isConnect() ||
+	    (m_fne.arsRecovery() && m_rfPDU.sap() == 4U && !m_fne.registeredIP(id))) &&
+	    (!m_lookup || !m_lookup->exists(id))) {
 		LogMessage("P25, FNE unknown Radio ID %u, registration ignored",id);
 		return;
 	}
@@ -956,10 +1084,23 @@ void CP25Control::enableDataGateway(unsigned int port)
 void CP25Control::clock(unsigned int ms)
 {
 	m_fne.clock(ms);
-	if (m_dataLink.clock(ms))
+	m_queryWindow -= std::min(ms, m_queryWindow);
+	m_queryCooldown -= std::min(ms, m_queryCooldown);
+	if (m_dataLink.clock(ms)) {
+		m_queryWindow = 0U;
 		m_fne.snapshot();
+		if (m_statusTarget && m_duplex && !m_remoteGateway && !g_listenOnly) {
+			const unsigned char target[] = { static_cast<unsigned char>(m_statusTarget >> 16),
+				static_cast<unsigned char>(m_statusTarget >> 8), static_cast<unsigned char>(m_statusTarget) };
+			m_dataLink.write(CP25DataNetwork::STATUS_QUERY, 0U, 0U, 0U, 0U, 0U, target, sizeof(target));
+		}
+	}
 	CP25DataNetwork::Frame packet;
 	for (unsigned int i=0U; i<8U && m_dataLink.read(packet); ++i) {
+		if (packet.op == CP25DataNetwork::STATUS_QUERY) {
+			requestStatus(packet);
+			continue;
+		}
 		if (packet.op==CP25DataNetwork::PING)
 			m_dataLink.write(CP25DataNetwork::PONG);
 		if (packet.op == CP25DataNetwork::RESTORE && allowFNE(packet.id) &&
@@ -1289,9 +1430,9 @@ void CP25Control::createNetHeader()
 // Motorola radios with "Send Location to Peer" enabled alternate the group
 // link control word with an embedded GPS word across the LDU1s of a voice
 // transmission: opcode 0x06, MFID 0x90, then a flags byte whose LSB marks the
-// position as stale, a sign bit and 23 bits of latitude in units of
-// 90/0x7FFFFF degrees, and a sign bit and 23 bits of longitude in units of
-// 180/0x7FFFFF degrees. Decode it and pass the position on for APRS.
+// position as stale, then 24 bits each for latitude and longitude.
+// The high bit contributes -90 or -180 degrees respectively. The lower
+// 23 bits give the offset from that base, or from zero if the high bit is clear.
 void CP25Control::checkEmbeddedGPS(const unsigned char* frame)
 {
 	unsigned char rs[9U];
@@ -1313,9 +1454,9 @@ void CP25Control::checkEmbeddedGPS(const unsigned char* frame)
 	float longitude = float(lonRaw) * 180.0F / 8388607.0F;
 
 	if (latSign)
-		latitude = -latitude;
+		latitude -= 90.0F;
 	if (lonSign)
-		longitude = -longitude;
+		longitude -= 180.0F;
 
 	unsigned int srcId = m_rfData.getSrcId();
 
@@ -1548,6 +1689,7 @@ bool CP25Control::isBusy() const
 void CP25Control::enable(bool enabled)
 {
 	if (!enabled && m_enabled) {
+		m_queryWindow = 0U;
 		m_queue.clear();
 		m_fne.reset();
 

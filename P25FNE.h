@@ -38,8 +38,12 @@ public:
 		const std::string& pool = "", bool motorola = false);
 	void setEchoGreeting(const std::u16string& text) { m_greeting = text; }
 	void setSinglePDU(bool enabled) { m_singlePDU = enabled; }
+	void setARSRecovery(bool enabled) { m_arsRecovery = enabled; }
+	bool setTerminal(const std::string& binding);
+	bool arsRecovery() const { return m_arsRecovery && m_motorola && m_firstIP && m_peers.size() == 1U && m_link; }
 	void attach(CP25DataNetwork* link) { m_link=link; }
 	bool external() const { return m_link!=nullptr; }
+	bool permits(unsigned int id) const { return m_peers.count(id) != 0U; }
 	void snapshot();
 	bool restore(const CP25DataNetwork::Frame& packet);
 	bool finish(const CP25DataNetwork::Frame& packet);
@@ -81,6 +85,13 @@ private:
 		CP25PDU::Repair inbound;
 		unsigned int session = 0U, requestID = 0U;
 		bool arsReady = false;
+		bool verifiedTMS = false;
+		unsigned int refreshWindow = 0U;
+		unsigned int refreshTimeouts = 0U;
+		unsigned char terminalCounter[4] = {};
+		unsigned int terminalSize = 0U;
+		bool terminalBitmap = false;
+		unsigned int terminalWindow = 0U;
 		bool recovering = false;
 		bool restoreBlocked = false;
 		unsigned int recoveryWindow = 0U;
@@ -130,6 +141,9 @@ private:
 	std::vector<unsigned int> m_order;
 	uint32_t m_firstIP = 0U, m_lastIP = 0U;
 	bool m_motorola = false;
+	bool m_arsRecovery = false;
+	uint32_t m_terminalID = 0U, m_terminalIP = 0U;
+	bool m_terminalFile = false;
 	uint32_t logicalIP(unsigned int id, const Peer& peer) const;
 	bool reportAddress(unsigned int id, const Peer& peer, bool changed);
 };

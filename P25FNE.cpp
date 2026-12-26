@@ -44,6 +44,18 @@ static_assert(MAX_TEXT_PACKET <= FRAGMENT * 8U, "FSN would wrap");
 constexpr uint16_t TMS_PORT = 4007U;
 constexpr uint16_t ARS_PORT = 4005U;
 constexpr uint16_t LRRP_PORT = 4001U;
+constexpr uint16_t TERMINAL_PORT = 51025U;
+
+// Keep this diagnostic path limited to a counter and deterministic padding.
+// Each size is a multiple of 16 bytes, except the original four-byte test.
+bool terminalSample(const CP25UDP& udp)
+{
+	if (udp.size == 4U) return true;
+	if (!udp.size || udp.size > 416U || udp.size % 16U) return false;
+	for (unsigned int i = 4U; i < udp.size; ++i)
+		if (udp.payload[i] != ((i * 73U + udp.payload[i % 4U]) & 255U)) return false;
+	return true;
+}
 
 // Only device registration, never user login. Skip the two optional
 // length-prefixed fields without copying or exposing their contents.
@@ -173,6 +185,8 @@ bool CP25FNE::configure(const std::string& ids, bool tmsProbe, bool ars, bool ec
 	m_peers.clear();
 	m_order.clear();
 	m_firstIP = m_lastIP = 0U;
+	m_terminalID = m_terminalIP = 0U;
+	m_terminalFile = false;
 	m_motorola = false;
 	m_tmsProbe = tmsProbe;
 	m_ars = ars;
@@ -211,6 +225,32 @@ bool CP25FNE::configure(const std::string& ids, bool tmsProbe, bool ars, bool ec
 		m_motorola = motorola;
 	}
 	return true;
+}
+
+bool CP25FNE::setTerminal(const std::string& binding)
+{
+	for (auto& pair : m_peers) pair.second.terminalWindow = 0U;
+	m_terminalID = m_terminalIP = 0U;
+	m_terminalFile = false;
+	if (binding.empty()) return true;
+	const bool files = binding.size() > 5U && binding.compare(binding.size()-5U,5U,"/file")==0;
+	const auto endpoint = files ? binding.substr(0U, binding.size()-5U) : binding;
+	const auto at = endpoint.find('@');
+	uint32_t ip = 0U;
+	if (!m_motorola || !m_firstIP || at == std::string::npos ||
+		!privateAddress(endpoint.substr(at + 1U), ip) || ip == SERVER ||
+		(m_firstIP <= ip && ip <= m_lastIP))
+		return false;
+	const auto id = binding.substr(0U, at);
+	for (const auto& peer : m_peers) {
+		if (std::to_string(peer.first) == id) {
+			m_terminalID = peer.first;
+			m_terminalIP = ip;
+			m_terminalFile = files;
+			return true;
+		}
+	}
+	return false;
 }
 
 unsigned int CP25FNE::reservedIP(unsigned int id) const
@@ -262,6 +302,9 @@ void CP25FNE::snapshot()
 	for (auto& item : m_peers) {
 		Peer& p=item.second;
 		p.requestID=0U;
+		p.refreshWindow=p.refreshTimeouts=p.tmsWindow=0U;
+		p.verifiedTMS=false;
+		p.terminalWindow=0U;
 		p.arq = RetryState{};
 		p.inbound = CP25PDU::Repair{};
 		if (p.lease)
@@ -284,7 +327,7 @@ bool CP25FNE::restore(const Link::Frame& f)
 	if (f.ip != (m_firstIP ? reservedIP(f.id) : automatic)) return false;
 	const uint32_t rfIP = f.flags ? automatic : f.ip;
 	Peer& p = it->second;
-	if (p.lease || p.pending || p.cooldown || p.restoreBlocked)
+	if (p.lease || p.pending || p.cooldown || p.arsDelay || p.recovering || p.restoreBlocked)
 		return false;
 	for (const auto& pair : m_peers)
 		if ((pair.second.lease || pair.second.pending) && pair.second.ip == rfIP)
@@ -356,7 +399,10 @@ CP25FNE::Event CP25FNE::forward(Peer& p,const CP25PDU& pdu,CP25NID& nid,Reply& r
 	}
 	if (!m_link->write(Link::RX,pdu.llid(),p.session,renewal,src,0,ip,size))
 		return Event::NONE;
-	if (service) p.tmsWindow = 0U;
+	if (service) {
+		p.tmsWindow = 0U;
+		p.verifiedTMS = true;
+	}
 	if (renewal) p.lease = renewal;
 	encode(reply,nid,pdu,false,0U);
 	return Event::GATEWAY_RX;
@@ -375,18 +421,30 @@ CP25FNE::Event CP25FNE::transmit(const Link::Frame& f,CP25NID& nid,bool idle,Rep
 	if (!f.request || it==m_peers.end() || !it->second.lease || f.session!=it->second.session ||
 		f.ip!=logicalIP(f.id,it->second) || f.data.size()>MAX_TEXT_PACKET || !udp.decode(f.data.data(),f.data.size()) ||
 		udp.src!=SERVER || udp.dst!=f.ip || udp.src==udp.dst || udp.sport!=udp.dport ||
-		(udp.dport!=ARS_PORT && udp.dport!=TMS_PORT && udp.dport!=LRRP_PORT))
+		(udp.dport!=ARS_PORT && udp.dport!=TMS_PORT && udp.dport!=LRRP_PORT && udp.dport!=TERMINAL_PORT))
 		return reject(Link::INVALID);
 	// Only the one-shot immediate request with a four-byte transaction ID.
 	static const unsigned char immediate[] = {0x05U,0x06U,0x22U,0x04U};
 	if (udp.dport==LRRP_PORT && (udp.size!=8U || ::memcmp(udp.payload,immediate,sizeof(immediate))))
 		return reject(Link::INVALID);
 	Peer& p=it->second;
+	// A grouped file receipt reserves only the low four bits for its bitmap.
+	// Never take the PAN destination from a P25D client.
+	const bool terminal = udp.dport == TERMINAL_PORT;
+	if (terminal && (f.id != m_terminalID || !p.terminalWindow || f.flags || p.recovering ||
+		!p.arsReady || p.ip != (0xD0000001U | (f.id << 4)) ||
+		(udp.size != 4U && udp.size != p.terminalSize) || !terminalSample(udp) ||
+		::memcmp(udp.payload,p.terminalCounter,3U) ||
+		((udp.payload[3]^p.terminalCounter[3]) & (p.terminalBitmap ? 0xF0U : 0xFFU))))
+		return reject(Link::INVALID);
 	if (!idle || p.udpPending) return reject(Link::BUSY);
 	const bool ars=udp.dport==ARS_PORT;
 	static const unsigned char probe[] = {0U,3U,0xF0U,0U,3U};
 	const bool check = udp.dport==TMS_PORT && udp.size == sizeof(probe) && !::memcmp(udp.payload,probe,sizeof(probe));
-	if (p.recovering ? !check : (!ars && !p.arsReady))
+	// After both ARS replies timed out, allow one service probe only.
+	// The prior lease and the peer identity must still be intact.
+	const bool recheck = check && arsRecovery() && p.refreshWindow && p.refreshTimeouts == 2U;
+	if (p.recovering ? !check : (!ars && !p.arsReady && !recheck))
 		return reject(Link::INVALID);
 	const unsigned int ns=ars ? 0U : p.next;
 	unsigned char header[12U]={0x76U,0xC4U};
@@ -399,8 +457,9 @@ CP25FNE::Event CP25FNE::transmit(const Link::Frame& f,CP25NID& nid,bool idle,Rep
 	}
 	const unsigned char* payload = f.data.data();
 	unsigned char translated[MAX_TEXT_PACKET];
-	if (p.ip != f.ip) {
-		udp.dst = p.ip;
+	const uint32_t radioDestination = terminal ? m_terminalIP : p.ip;
+	if (radioDestination != f.ip) {
+		udp.dst = radioDestination;
 		if (udp.encode(translated,sizeof(translated),uint16_t(payload[4] << 8 | payload[5])) != f.data.size())
 			return reject(Link::INVALID);
 		payload = translated;
@@ -410,7 +469,11 @@ CP25FNE::Event CP25FNE::transmit(const Link::Frame& f,CP25NID& nid,bool idle,Rep
 		return reject(Link::INVALID);
 	}
 	p.requestID=f.request;
-	if (check) p.tmsWindow = 16000U;
+	if (terminal) p.terminalWindow = 0U;
+	if (check) {
+		p.tmsWindow = 16000U;
+		p.refreshWindow = p.refreshTimeouts = 0U;
+	}
 	p.arsPending=ars;
 	p.udpPending=12000U;
 	p.udpNS=reply.ns=ns;
@@ -505,20 +568,24 @@ void CP25FNE::clock(unsigned int ms)
 	for (auto& pair : m_peers) {
 		Peer& peer = pair.second;
 		tick(peer.recoveryWindow, ms);
-		if (peer.recovering && !peer.recoveryWindow) {
+		tick(peer.refreshWindow, ms);
+		if ((peer.recovering && !peer.recoveryWindow) || (peer.lease && ms >= peer.lease)) {
+			// Destroy the old state. After a quiet interval a *new* ARS and
+			// two-way TMS check may start over. Never reopen RESTORE.
 			release(pair.first,peer);
+			if (arsRecovery()) {
+				peer.restoreBlocked = false;
+				peer.arsDelay = 60000U;
+			}
 			continue;
 		}
 		if (peer.pending && ms >= peer.pending)
 			peer.ip = 0U;
 		tick(peer.pending, ms);
-		if (peer.lease && ms >= peer.lease) {
-			release(pair.first,peer);
-			continue;
-		}
 		tick(peer.lease, ms);
 		tick(peer.cooldown, ms);
 		tick(peer.arq.cooldown, ms);
+		tick(peer.terminalWindow, ms);
 		if (peer.inbound.window && ms >= peer.inbound.window)
 			peer.inbound = CP25PDU::Repair{};
 		tick(peer.inbound.window, ms);
@@ -526,6 +593,8 @@ void CP25FNE::clock(unsigned int ms)
 		tick(peer.probeWindow, ms);
 		const bool timeout = peer.udpPending && ms >= peer.udpPending;
 		if (timeout) {
+			if (peer.arsPending && peer.refreshWindow && peer.requestID)
+				++peer.refreshTimeouts;
 			status(pair.first,peer,Link::TIMEOUT);
 			peer.arsPending=false;
 		}
@@ -825,9 +894,34 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 		return Event::NONE;
 	Peer& peer = it->second;
 	const unsigned char* h = pdu.header();
+	// A new on-air ARS request can initiate a check after a cold start
+	// or timeout. Explicit disconnects still require a new CONNECT.
+	// Before its ACK there is no lease, session or UP to the gateway.
+	if (peer.recovering && !peer.lease && (pdu.isDisconnect() || pdu.isConnect()))
+		release(id,peer);
 	if (pdu.isDisconnect() || pdu.isConnect())
 		peer.restoreBlocked = true;
+	if (pdu.isDisconnect() && !canSend && (peer.lease || peer.pending)) {
+		release(id,peer);
+		return Event::DISCONNECT;
+	}
 	if (pdu.format() == 3U) {
+		if (!peer.lease && peer.recovering && peer.arsPending && peer.udpPending &&
+		    !pdu.blocks() && h[0U] == 3U && h[6U] == 0x80U && h[1U] == 0x08U &&
+		    (!pdu.mfid() || pdu.mfid() == peer.mfid) && m_link && m_link->connected()) {
+			peer.arsPending = false;
+			peer.udpPending = 0U;
+			peer.arq = RetryState{};
+			peer.session = ++m_session;
+			// Existing state 3 is probe-only. Only a separate, valid TMS
+			// response during the probe can start a full hour.
+			peer.lease = peer.recoveryWindow = 50000U;
+			if (!reportAddress(id,peer,false)) {
+				release(id,peer);
+				return Event::NONE;
+			}
+			return Event::ARS_ACK;
+		}
 		if (pdu.blocks())
 			return canSend ? retryBlocks(peer,pdu,nid,reply) : Event::NONE;
 		if (peer.lease && (peer.udpPending || peer.text.retry) && h[0U] == 3U && h[6U] == 0x80U &&
@@ -843,6 +937,7 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 				}
 				if (peer.arsPending) {
 					peer.arsPending = false;
+					peer.refreshWindow = peer.refreshTimeouts = 0U;
 					peer.arsReady=true;
 					if (m_tmsProbe && !m_link) {
 						peer.probeDelay = 2800U;
@@ -863,6 +958,7 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 				}
 				if (peer.arsPending) {
 					peer.arsPending = false;
+					peer.refreshWindow = peer.refreshTimeouts = 0U;
 					return Event::ARS_NACK;
 				}
 				return Event::UDP_NACK;
@@ -891,7 +987,11 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 		}
 		return Event::NONE;
 	}
-	if (peer.lease && pdu.sap() == 4U && (h[6U] & 0x80U) && (h[9U] & 0x3FU) == 0U &&
+	const bool cold = !peer.lease && !peer.pending && !peer.cooldown && !peer.restoreBlocked &&
+		!peer.arsDelay && !m_firstSnapshot && !m_restoreWindow && arsRecovery() &&
+		m_link->connected() && canSend &&
+		h[0U] == 0x56U && (h[8U] & 0x0FU) == 8U && (!pdu.mfid() || pdu.mfid()==0x90U);
+	if ((peer.lease || cold) && pdu.sap() == 4U && (h[6U] & 0x80U) && (h[9U] & 0x3FU) == 0U &&
 		(h[0U] == 0x15U || h[0U] == 0x56U)) {
 		if (h[0U] == 0x56U)
 			peer.inbound = CP25PDU::Repair{};
@@ -907,6 +1007,27 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 			return Event::UDP_BAD;
 		const bool ars = (m_ars || m_link) && h[0U] == 0x56U && udp.sport == ARS_PORT && udp.dport == ARS_PORT;
 		const char* error = ars ? arsError(udp, id) : nullptr;
+		if (cold && (!ars || error || udp.dst != SERVER || udp.src != (0xD0000001U | (id << 4))))
+			return Event::NONE;
+		// A terminal behind an APX keeps its own source IP on RF. Only the
+		// counter service may use it. Never learn it as the peer's RF alias.
+		const bool grouped = m_terminalFile && udp.size == 352U && !::memcmp(udp.payload+4U,"P25F0002",8U) &&
+			udp.payload[17] <= 1U && !(udp.payload[3] & 15U);
+		const bool file = grouped || (m_terminalFile && udp.size == 352U && !::memcmp(udp.payload+4U,"P25F0001",8U));
+		if (id == m_terminalID && udp.src == m_terminalIP && udp.dst == SERVER &&
+			udp.sport == TERMINAL_PORT && udp.dport == TERMINAL_PORT && (file || terminalSample(udp))) {
+			if (!m_link || !m_link->connected() || !canSend || !peer.lease || !peer.arsReady ||
+				peer.recovering || peer.ip != (0xD0000001U | (id << 4)) || h[0U] != 0x56U)
+				return Event::NONE;
+			const auto result = forward(peer,pdu,nid,reply,pdu.data(),pdu.size());
+			if (result == Event::GATEWAY_RX) {
+				::memcpy(peer.terminalCounter,udp.payload,4U);
+				peer.terminalSize = file ? 4U : udp.size;
+				peer.terminalBitmap = grouped;
+				peer.terminalWindow = grouped && !udp.payload[17] ? 0U : 8000U;
+			}
+			return result;
+		}
 		if (ars)
 			reply.arsStatus = error ? error : "device";
 		// Only a zero-address CONNECT may switch from the local fallback
@@ -916,9 +1037,9 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 		const bool text = (m_echo || m_route) && peer.tmsReady && h[0U] == 0x56U && udp.sport == TMS_PORT &&
 			udp.dport == TMS_PORT && udp.size != 4U;
 		const bool local = udp.dst == SERVER || ((text || (m_link && !ars)) && localDestination(udp.dst));
-		if ((udp.src != peer.ip && !autoIP) || !local || udp.src == udp.dst)
+		if ((udp.src != peer.ip && !autoIP && !cold) || !local || udp.src == udp.dst)
 			return Event::UDP_WRONG_ADDRESS;
-		if (peer.recovering) {
+		if ((peer.recovering && !cold) || (!ars && !peer.arsReady && peer.tmsWindow && m_link)) {
 			if (!canSend || !peer.tmsWindow || h[0U] != 0x56U || udp.dst != SERVER ||
 				udp.sport != TMS_PORT || udp.dport != TMS_PORT || udp.size != 4U ||
 				udp.payload[0] || udp.payload[1] != 2U || (udp.payload[2] & 31U) != 31U || udp.payload[3])
@@ -949,8 +1070,15 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 				if (pair.first != id && (other.lease || other.pending) && other.ip == udp.src)
 					return Event::CONFLICT;
 			}
-			if (m_link) {
+			if (m_link && !cold) {
 				if (!m_link->connected()) return Event::NONE;
+				// A repeated registration is not a new CONNECT. Never use a
+				// previous probe's window or carry permission across ARS requests.
+				peer.refreshWindow = arsRecovery() && peer.arsReady && peer.verifiedTMS &&
+					peer.ip == udp.src && udp.src == (0xD0000001U | (id << 4)) &&
+					udp.dst == SERVER && (h[8U] & 15U) == 8U && (!pdu.mfid() || pdu.mfid()==0x90U) ? 45000U : 0U;
+				peer.refreshTimeouts = peer.tmsWindow = 0U;
+				peer.verifiedTMS = false;
 				if (peer.ip!=udp.src) {
 					peer.ip=udp.src;
 					if (!reportAddress(id,peer,true)) return Event::NONE;
@@ -958,6 +1086,7 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 				peer.assignedIP=false;
 				peer.arsDelay=1000U;
 				peer.arsReady=false;
+				peer.terminalWindow=0U;
 				peer.text=TextState{};
 				return forward(peer,pdu,nid,reply,pdu.data(),pdu.size());
 			}
@@ -976,6 +1105,11 @@ CP25FNE::Event CP25FNE::process(const CP25PDU& pdu, CP25NID& nid, bool canSend, 
 			if (!size || !appendUDP(peer, reply, nid, header, packet, size)) {
 				reply.length = 0U;
 				return Event::NONE;
+			}
+			if (cold) {
+				peer.mfid = 0x90U;
+				peer.recovering = true;
+				if (!peer.recoveryWindow) peer.recoveryWindow = 50000U;
 			}
 			peer.ip = udp.src;
 			peer.assignedIP = false;

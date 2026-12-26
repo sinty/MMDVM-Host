@@ -7,6 +7,7 @@
 #include "CRC.h"
 #include "P25Trellis.h"
 #include "P25Utils.h"
+#include "Sync.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -69,6 +70,44 @@ Frame readFrame()
 {
 	Frame out(P25_LDU_FRAME_LENGTH_BYTES);
 	assert(std::fread(out.data(), 1U, out.size(), stdin) == out.size());
+	return out;
+}
+
+// Single confirmed SAP 4 PDU including padding and packet CRC.
+// Both synthetic counters deliberately reuse the same radio sequence number.
+Frame terminalFrame(const CP25UDP& udp, unsigned int id = 1000001U)
+{
+	const unsigned int blocks = (udp.size+28U+4U+15U)/16U;
+	const unsigned int end = blocks*16U-4U;
+	const unsigned int frames = (308U+blocks*196U+1679U)/1680U;
+	Frame out(frames*P25_LDU_FRAME_LENGTH_BYTES);
+	Frame data(blocks*16U);
+	const unsigned int size = udp.encode(data.data(),end,7U);
+	assert(size == udp.size+28U);
+	const auto crc = CP25PDU::packetCRC(data.data(),end);
+	for (unsigned int i=0; i<4; ++i) data[end+i] = crc >> (24-8*i);
+	unsigned char h[12] = {0x56U,0xC4U,0x90U,0,0,0,0x83U,0,0xA8U};
+	h[3] = id >> 16;
+	h[4] = id >> 8;
+	h[5] = id;
+	h[6] = 0x80U | blocks;
+	h[7] = end - size;
+	CCRC::addCCITT162(h,12U);
+	CP25Trellis t;
+	unsigned char fec[25] = {};
+	t.encode12(h,fec);
+	CP25Utils::encode(fec,out.data(),withStatus(112U),withStatus(308U));
+	for (unsigned int i=0; i<blocks; ++i) {
+		unsigned char b[18] = {};
+		b[0] = i << 1;
+		::memcpy(b+2,data.data()+i*16,16);
+		const auto blockCRC = CP25PDU::blockCRC(b);
+		b[0] |= blockCRC >> 8;
+		b[1] = blockCRC;
+		t.encode34(b,fec);
+		const unsigned int pos = 308U + i*196U;
+		CP25Utils::encode(fec,out.data(),withStatus(pos),withStatus(pos+196U));
+	}
 	return out;
 }
 
@@ -154,8 +193,183 @@ void checkAir(const unsigned char* air, const Frame& reference, unsigned int len
 }
 }
 
+static void checkStatusAck()
+{
+	CDMRLookup lookup("", 0U);
+	CRSSIInterpolator rssi;
+	CP25NID nid(0x293U);
+	CP25Trellis trellis;
+	unsigned char request[P25_TSDU_FRAME_LENGTH_BYTES + 2U] = { TAG_DATA, 1U };
+	unsigned char response[P25_LDU_FRAME_LENGTH_BYTES + 4U] = {};
+	unsigned char block[12U] = { 0x98, 0, 1, 0, 0, 0, 42, 1, 2, 3 };
+	auto send = [&](CP25Control& ctl, bool corrupt = false, unsigned int size = sizeof(request)) {
+		unsigned char bits[25U] = {};
+		CSync::addP25Sync(request + 2U);
+		nid.encode(request + 2U, P25_DUID_TSDU);
+		CCRC::addCCITT162(block, sizeof(block));
+		if (corrupt) block[11U] ^= 1U;
+		trellis.encode12(block, bits);
+		CP25Utils::encode(bits, request + 2U, 114U, 318U);
+		return ctl.writeModem(request, size);
+	};
+	auto configure = [](CP25Control& ctl, const std::string& ids, const std::string& target) {
+		ctl.configureFNE(ids, false, false, false, false, false, "", false, target);
+	};
+	CP25Control ctl(0x293U, 66051U, true, true, nullptr, 120U, true, &lookup, false, false, nullptr, &rssi);
+	ctl.configureFNE("66051");
+	assert(!send(ctl)); // no dispatch address configured
+	configure(ctl, "66052", "42");
+	assert(!send(ctl)); // absent from FNEIds
+	configure(ctl, "66051,66052", "42");
+	block[9U] = 4U;
+	assert(!send(ctl)); // excluded by SelfOnly
+	block[9U] = 3U;
+	block[6U] = 43U;
+	assert(!send(ctl));
+	block[6U] = 42U;
+	block[0U] = 0xD8U;
+	assert(!send(ctl)); // protected
+	block[0U] = 0x18U;
+	assert(!send(ctl)); // not the last block
+	block[0U] = 0x98U;
+	block[1U] = 0x90U;
+	assert(!send(ctl)); // vendor opcode
+	block[1U] = 0U;
+	assert(!send(ctl, true));
+	assert(!send(ctl, false, 21U));
+	request[1U] = 0U;
+	assert(!send(ctl));
+	request[1U] = 1U;
+	g_listenOnly = true;
+	assert(!send(ctl));
+	g_listenOnly = false;
+	assert(!ctl.readModem(response));
+	for (bool remote : {false, true}) {
+		CP25Control disabled(0x293U, 66051U, true, true, nullptr, 120U, remote, &lookup, remote, false, nullptr, &rssi);
+		configure(disabled, "66051", "42");
+		assert(!send(disabled) && !disabled.readModem(response));
+	}
+	request[0U] = TAG_EOT;
+	assert(!send(ctl) && !ctl.readModem(response));
+#if !defined(_WIN32)
+	// Use a real local P25D stream with no IP registration.
+	int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t len = sizeof(addr);
+	assert(listener >= 0 && !::bind(listener,reinterpret_cast<sockaddr*>(&addr),len));
+	assert(!::listen(listener,1) && !::getsockname(listener,reinterpret_cast<sockaddr*>(&addr),&len));
+	ctl.enableDataGateway(ntohs(addr.sin_port));
+	for (int i=0; i<10; ++i) { ctl.clock(1U); ::usleep(1000); }
+	timeval timeout{2,0};
+	assert(!::setsockopt(listener,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)));
+	int client = ::accept(listener,nullptr,nullptr);
+	assert(client>=0 && !::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)));
+	auto checkEvent = [&](unsigned char op, unsigned char flags, unsigned char code) {
+		unsigned char b[33U] = {};
+		const unsigned int size = op == 15U ? 33U : 28U;
+		assert(::recv(client,b,size,MSG_WAITALL) == int(size));
+		assert(b[3]==size-4U && b[9]==op && b[10]==flags);
+		if (op==15U) {
+			assert(b[12]==0 && b[13]==1 && b[14]==2 && b[15]==3);
+			for (unsigned int i=16; i<28; ++i) assert(!b[i]);
+			assert(b[28]==code && !b[29] && !b[30] && !b[31] && b[32]==42);
+		}
+	};
+	checkEvent(1U,0U,0U);
+	checkEvent(11U,1U,0U);
+	unsigned char capability[31U] = {};
+	assert(::recv(client,capability,sizeof(capability),MSG_WAITALL) == int(sizeof(capability)));
+	assert(capability[3]==27 && capability[9]==16 && capability[30]==42);
+	for (unsigned int i=10; i<30; ++i) assert(!capability[i]);
+#endif
+	for (unsigned char code : {1U, 2U, 1U}) {
+		request[0U] = code == 1U ? TAG_HEADER : TAG_DATA;
+		block[2U] = code;
+		assert(send(ctl));
+		assert(!send(ctl)); // a response is still queued
+		assert(ctl.readModem(response) == sizeof(request));
+		assert(response[0U] == TAG_DATA && response[1U] == 0U);
+		assert(nid.decode(response + 2U) && nid.getDUID() == P25_DUID_TSDU);
+		unsigned char bits[25U] = {}, ack[12U] = {};
+		CP25Utils::decode(response + 2U, bits, 114U, 318U);
+		assert(trellis.decode12(bits, ack) && CCRC::checkCCITT162(ack, sizeof(ack)));
+		const unsigned char expected[] = { 0xA0, 0, 0x98, 0, 0, 0, 42, 1, 2, 3 };
+		assert(std::memcmp(expected, ack, sizeof(expected)) == 0);
+		response[1U] = 1U;
+		assert(ctl.writeModem(response, sizeof(request)));
+		assert(!ctl.readModem(response)); // no ACK loop
+		ctl.clock(1U);
+#if !defined(_WIN32)
+		checkEvent(15U,1U,code);
+		checkEvent(15U,0U,code);
+#endif
+		for (unsigned int i=0; i<60U; ++i) {
+			ctl.clock(100U);
+			assert(!ctl.readModem(response));
+		}
+	}
+#if !defined(_WIN32)
+	// Send a query on the loopback connection and independently decode its
+	// RF bytes. The IP service is deliberately not registered.
+	auto query = [&](unsigned char req, unsigned char result, unsigned char radio = 3U, unsigned char extra = 0U) {
+		unsigned char b[28U] = {0,0,0,24,'P','2','5','D',1,16,extra,0,0,1,2,radio,0,0,0,0,0,0,0,req};
+		assert(::send(client,b,sizeof(b),0)==int(sizeof(b)));
+		for (int i=0; i<12; ++i) { ctl.clock(1U); ::usleep(1000); }
+		unsigned char reply[28U] = {};
+		assert(::recv(client,reply,sizeof(reply),MSG_WAITALL)==int(sizeof(reply)));
+		b[10]=result;
+		assert(!std::memcmp(b,reply,sizeof(b)));
+	};
+	block[0]=0x99;
+	assert(!send(ctl)); // unsolicited STS_Q_RSP
+	query(1,5,4); // SelfOnly
+	query(2,5,3,1); // malformed
+	g_listenOnly=true;
+	query(3,5);
+	g_listenOnly=false;
+	assert(!ctl.readModem(response));
+	query(4,1);
+	assert(ctl.readModem(response)==sizeof(request));
+	assert(response[0]==TAG_DATA && !response[1] && nid.decode(response+2) && nid.getDUID()==P25_DUID_TSDU);
+	unsigned char raw[25U] = {}, decoded[12U] = {};
+	CP25Utils::decode(response+2U,raw,114U,318U);
+	assert(trellis.decode12(raw,decoded) && CCRC::checkCCITT162(decoded,sizeof(decoded)));
+	const unsigned char expectedQuery[] = {0x9A,0,0,0,1,2,3,0,0,42};
+	assert(!std::memcmp(expectedQuery,decoded,sizeof(expectedQuery)));
+	query(5,4); // cooldown
+	block[6]=43;
+	assert(!send(ctl));
+	block[6]=42;
+	assert(!send(ctl,true));
+	block[0]=0x98;
+	assert(send(ctl) && ctl.readModem(response)==sizeof(request)); // update, still waiting
+	ctl.clock(1U);
+	checkEvent(15U,1U,1U);
+	block[0]=0x99;
+	block[2]=2;
+	block[3]=9;
+	assert(send(ctl) && !ctl.readModem(response));
+	assert(!send(ctl)); // duplicate response
+	ctl.clock(1U);
+	unsigned char reply[33U] = {};
+	assert(::recv(client,reply,sizeof(reply),MSG_WAITALL)==int(sizeof(reply)));
+	const unsigned char expectedReply[] = {0,0,0,29,'P','2','5','D',1,16,2,0,0,1,2,3,0,0,0,0,0,0,0,4,0,0,0,0,2,9,0,0,42};
+	assert(!std::memcmp(reply,expectedReply,sizeof(reply)));
+	ctl.clock(15000U);
+	query(6,1);
+	assert(ctl.readModem(response)==sizeof(request));
+	ctl.clock(8001U);
+	assert(!send(ctl) && !ctl.readModem(response)); // late, no retries
+	::close(client);
+	::close(listener);
+#endif
+}
+
 int main()
 {
+	checkStatusAck();
 	CP25PDU pdu;
 	auto invalid = selective(3U,1U,true);
 	assert(pdu.append(invalid.data(),invalid.size()) == Result::BAD_CRC);
@@ -680,7 +894,14 @@ int main()
 		f.ip=poolFirst+1;
 		assert(!service.restore(f));
 		f.ip=poolFirst;
+		unsigned char sample[] = {0U,0U,0U,1U,0U};
+		CP25UDP pan{0xAC143817U,CP25FNE::SERVER,51025U,51025U,sample,4U};
+		const auto firstCounter = terminalFrame(pan);
+		const std::string binding = "1000001@172.20.56.23";
+		assert(service.setTerminal(binding));
+		assert(submit(firstCounter)==Event::NONE && !reply.length);
 		assert(service.restore(f));
+		assert(submit(firstCounter)==Event::NONE && !reply.length);
 		assert(next(Link::UP)[6]==(Link::RF_ALIAS|3U));
 		f.op=Link::TX;
 		f.session=1;
@@ -694,6 +915,47 @@ int main()
 		assert(submit(ready)==Event::GATEWAY_RX && service.registeredIP(radio)==poolFirst);
 		incoming=next(Link::RX);
 		assert(datagram.decode(incoming.data()+24,incoming.size()-24) && datagram.src==poolFirst);
+		// With the feature off, reproduce the original PAN address rejection.
+		assert(service.setTerminal(""));
+		assert(submit(firstCounter)==Event::UDP_WRONG_ADDRESS && !reply.length);
+		for (auto bad : {"1000002@172.20.56.23","1000001@10.25.0.10","1000001@10.0.0.2",
+				"1000001@172.20.56.0","1000001@8.8.8.8","1000001@172.20.56.23x","172.20.56.23"}) {
+			assert(!service.setTerminal(bad));
+			assert(submit(firstCounter)==Event::UDP_WRONG_ADDRESS && !reply.length);
+		}
+		assert(service.setTerminal(binding));
+		assert(submit(firstCounter,false)==Event::NONE && !reply.length);
+		assert(submit(terminalFrame(pan,1000002U))==Event::NONE && !reply.length);
+		for (unsigned int i=0; i<7; ++i) {
+			auto bad = pan;
+			switch (i) {
+				case 0: ++bad.src; break;
+				case 1: ++bad.dst; break;
+				case 2: ++bad.sport; break;
+				case 3: ++bad.dport; break;
+				case 4: ++bad.size; break;
+				case 5: --bad.size; break;
+				case 6: bad.sport=bad.dport=4007U; break;
+			}
+			assert(submit(terminalFrame(bad))==Event::UDP_WRONG_ADDRESS && !reply.length);
+		}
+		// ACK each RF copy. Application deduplication belongs to the gateway.
+		for (unsigned int n=1; n<=2; ++n) {
+			sample[3]=n;
+			const Frame input=terminalFrame(pan);
+			for (unsigned int copy=0; copy<4; ++copy) {
+				assert(submit(input)==Event::GATEWAY_RX && reply.ns==2U && reply.length==63U);
+				assert(pdu.append(reply.air,45U)==Result::COMPLETE && pdu.llid()==radio);
+				assert(pdu.header()[0]==0x23U && pdu.header()[1]==0x0AU);
+				const auto rx=next(Link::RX);
+				assert(rx.size()==56U && rx[6]==0U && rx[15]==1U && rx[23]==10U);
+				assert(!rx[16] && !rx[17] && !rx[18] && !rx[19]);
+				assert(datagram.decode(rx.data()+24,32U) && datagram.src==poolFirst &&
+					datagram.dst==CP25FNE::SERVER && datagram.sport==51025U && datagram.dport==51025U &&
+					datagram.size==4U && !::memcmp(datagram.payload,sample,4U));
+			}
+		}
+		assert(service.registeredIP(radio)==poolFirst);
 		// A gateway may query a registered radio once. Do not pass through
 		// arbitrary data, triggered tracking or TMS probes on the location port.
 		f.op=Link::FINISH;
@@ -701,6 +963,170 @@ int main()
 		f.data.clear();
 		assert(service.finish(f));
 		f.op=Link::TX;
+		++f.request;
+		// Echo goes to the bound terminal on RF, while P25D uses the
+		// reservation. Check both IP/UDP checksums by decoding the air PDU.
+		CP25UDP response{CP25FNE::SERVER,poolFirst,51025U,51025U,sample,4U};
+		auto tryEcho = [&](unsigned int status, bool idle = true) {
+			f.data.resize(32U);
+			assert(response.encode(f.data.data(),32U,9U)==32U);
+			const auto result=service.transmit(f,nid,idle,reply);
+			assert(next(Link::STATUS)[6]==status);
+			if (status==Link::QUEUED)
+				assert(result==Event::GATEWAY_TX && reply.length);
+			else
+				assert(result==Event::NONE && !reply.length);
+		};
+		sample[3]=1U;
+		tryEcho(Link::INVALID); // superseded by counter 2
+		sample[3]=2U;
+		++f.session;
+		tryEcho(Link::INVALID);
+		--f.session;
+		response.dst=pan.src;
+		tryEcho(Link::INVALID);
+		response.dst=poolFirst;
+		tryEcho(Link::BUSY,false);
+		tryEcho(Link::QUEUED);
+		assert(pdu.append(reply.air+36,117)==Result::COMPLETE && pdu.llid()==radio);
+		assert(datagram.decode(pdu.data(),pdu.size()) && datagram.src==CP25FNE::SERVER &&
+			datagram.dst==pan.src && datagram.sport==51025U && datagram.dport==51025U &&
+			datagram.size==4U && !::memcmp(datagram.payload,sample,4U));
+		f.op=Link::FINISH;
+		f.data.clear();
+		assert(service.finish(f));
+		f.op=Link::TX;
+		++f.request;
+		tryEcho(Link::INVALID); // already consumed
+		assert(submit(firstCounter)==Event::GATEWAY_RX);
+		next(Link::RX);
+		service.clock(8000U);
+		sample[3]=1U;
+		tryEcho(Link::INVALID); // late
+		auto decodeBurst = [&](const unsigned char* buf, unsigned int length) {
+			for (unsigned int pos=0; pos<length; pos+=216U) {
+				const auto n = std::min(216U,length-pos);
+				assert(pdu.append(buf+pos,n)==(pos+n==length ? Result::COMPLETE : Result::MORE));
+			}
+		};
+		for (unsigned int n : {16U,64U,128U,256U,400U,416U,432U}) {
+			Frame payload(n);
+			payload[3]=n/16U;
+			for (unsigned int i=4; i<n; ++i) payload[i]=i*73U+payload[i%4U];
+			auto large=pan;
+			large.payload=payload.data();
+			large.size=n;
+			const Frame rf=terminalFrame(large);
+			decodeBurst(rf.data(),rf.size());
+			if (n>416U) {
+				assert(service.process(pdu,nid,true,reply)==Event::UDP_WRONG_ADDRESS && !reply.length);
+				continue;
+			}
+			assert(service.process(pdu,nid,true,reply)==Event::GATEWAY_RX);
+			const Frame rx=next(Link::RX);
+			assert(datagram.decode(rx.data()+24,rx.size()-24) && datagram.src==poolFirst &&
+				datagram.size==n && !::memcmp(datagram.payload,payload.data(),n));
+			large.src=CP25FNE::SERVER;
+			large.dst=poolFirst;
+			f.data.resize(n+28);
+			++f.request;
+			payload.back()^=1;
+			assert(large.encode(f.data.data(),f.data.size(),8)==n+28);
+			assert(service.transmit(f,nid,true,reply)==Event::NONE && next(Link::STATUS)[6]==Link::INVALID);
+			payload.back()^=1;
+			assert(large.encode(f.data.data(),f.data.size(),8)==n+28);
+			assert(service.transmit(f,nid,true,reply)==Event::GATEWAY_TX && next(Link::STATUS)[6]==Link::QUEUED);
+			decodeBurst(reply.air+36,reply.length-54U);
+			assert(datagram.decode(pdu.data(),pdu.size()) && datagram.dst==pan.src &&
+				datagram.size==n && !::memcmp(datagram.payload,payload.data(),n));
+			if (n==256U) {
+				// Compare non-adjacent blocks across modem writes after PAN translation.
+				const auto original=reply;
+				const auto ns=original.ns;
+				assert(submit(selective(ns,0x3B10U))==Event::SELECTIVE_RETRY);
+				assert(reply.ns==ns && reply.attempt==1U && reply.retryMask==0x3B10U);
+				unsigned int pos=1U;
+				for (const auto serial : {4U,8U,9U,11U,12U,13U})
+					assert(readCodedBlock(reply,pos++)==readCodedBlock(original,serial+1U));
+				service.clock(300U);
+				assert(submit(selective(ns,1U<<17))==Event::SELECTIVE_RETRY);
+				assert(reply.attempt==2U && readCodedBlock(reply,1U)==readCodedBlock(original,18U));
+				service.clock(300U);
+				assert(submit(selective(ns,1U<<17))==Event::NONE && !reply.length);
+			}
+			f.op=Link::FINISH;
+			f.data.clear();
+			assert(service.finish(f));
+			f.op=Link::TX;
+		}
+		// File envelopes require a separate binding. A short receipt must
+		// match the current token and cannot be reused.
+		for (bool file : {false,true}) {
+			Frame payload(file ? 352U : 256U);
+			payload[3]=42U;
+			for (unsigned int i=4; i<payload.size(); ++i) payload[i]=i*73U+payload[i%4U];
+			if (file) ::memcpy(payload.data()+4U,"P25F0001",8U);
+			auto large=pan;
+			large.payload=payload.data();
+			large.size=payload.size();
+			const Frame rf=terminalFrame(large);
+			if (file) {
+				decodeBurst(rf.data(),rf.size());
+				assert(service.process(pdu,nid,true,reply)==Event::UDP_WRONG_ADDRESS);
+				assert(service.setTerminal(binding+"/file"));
+			}
+			decodeBurst(rf.data(),rf.size());
+			assert(service.process(pdu,nid,true,reply)==Event::GATEWAY_RX);
+			next(Link::RX);
+			++f.request;
+			sample[3]=41U;
+			tryEcho(Link::INVALID);
+			sample[3]=42U;
+			tryEcho(Link::QUEUED);
+			decodeBurst(reply.air+36,reply.length-54U);
+			assert(datagram.decode(pdu.data(),pdu.size()) && datagram.dst==pan.src &&
+				datagram.size==4U && !::memcmp(datagram.payload,sample,4U));
+			f.op=Link::FINISH;
+			f.data.clear();
+			assert(service.finish(f));
+			f.op=Link::TX;
+			++f.request;
+			tryEcho(Link::INVALID);
+		}
+		// A grouped transfer opens a receipt window only on an explicit
+		// request. Only the low nibble can differ from its token.
+		Frame grouped(352U);
+		grouped[3]=0x30U;
+		::memcpy(grouped.data()+4U,"P25F0002",8U);
+		auto group=pan;
+		group.payload=grouped.data();
+		group.size=grouped.size();
+		for (unsigned int request : {0U,1U}) {
+			grouped[17]=request;
+			const Frame rf=terminalFrame(group);
+			decodeBurst(rf.data(),rf.size());
+			assert(service.process(pdu,nid,true,reply)==Event::GATEWAY_RX);
+			next(Link::RX);
+			sample[3]=0x3DU;
+			if (!request) {
+				tryEcho(Link::INVALID);
+				continue;
+			}
+			sample[3]=0x2DU;
+			tryEcho(Link::INVALID);
+			sample[3]=0x3DU;
+			tryEcho(Link::QUEUED);
+			decodeBurst(reply.air+36,reply.length-54U);
+			assert(datagram.decode(pdu.data(),pdu.size()) && datagram.size==4U &&
+				datagram.dst==pan.src && !::memcmp(datagram.payload,sample,4U));
+			f.op=Link::FINISH;
+			f.data.clear();
+			assert(service.finish(f));
+			f.op=Link::TX;
+			++f.request;
+			tryEcho(Link::INVALID);
+		}
+		assert(service.setTerminal(binding));
 		++f.request;
 		unsigned char location[] = {0x09,6,0x22,4,0,0,0,1};
 		CP25UDP query{CP25FNE::SERVER,poolFirst,4001U,4001U,location,sizeof(location)};
@@ -717,6 +1143,129 @@ int main()
 		assert(pdu.append(reply.air+36,117)==Result::COMPLETE);
 		assert(datagram.decode(pdu.data(),pdu.size()) && datagram.dst==0xD0F42411U &&
 			datagram.dport==4001U && datagram.size==8U && !::memcmp(datagram.payload,location,8));
+		service=CP25FNE{};
+		auto coldBoot = [&]() {
+			service = CP25FNE{};
+			assert(service.configure("1000001",false,false,false,false,pool,true));
+			service.attach(&pooled);
+			service.snapshot();
+			next(Link::IP_POOL);
+			next(Link::SNAPSHOT);
+			assert(submit(request)==Event::NONE);
+			service.clock(11000U);
+			assert(!service.arsRecovery() && submit(request)==Event::NONE);
+			service.setARSRecovery(true);
+		};
+		coldBoot();
+		assert(submit(request,false)==Event::NONE && !reply.length);
+		for (const Frame* bad : {&otherID,&truncated,&arsWrongIP,&wrongServer,&arsBadChecksum}) {
+			assert(submit(*bad)!=Event::ARS_SENT && !reply.length && !service.registeredIP(radio));
+		}
+		assert(submit(ready)==Event::NONE && submit(inbound)==Event::NONE);
+		assert(submit(request)==Event::ARS_SENT && !service.registeredIP(radio));
+		checkAir(reply.air,linkAck,45U,nid);
+		checkAir(reply.air+63U,success,117U,nid);
+		assert(submit(request)==Event::NONE && !reply.length);
+		assert(submit(probeAck)==Event::NONE);
+		service.clock(50001U);
+		assert(submit(arsAck)==Event::NONE && submit(request)==Event::NONE);
+		service.clock(60001U);
+		assert(submit(ready)==Event::NONE && submit(request)==Event::ARS_SENT);
+		assert(!service.registeredIP(radio));
+		service.reset();
+		service.clock(60001U);
+		assert(submit(arsAck)==Event::NONE && submit(request)==Event::NONE);
+		coldBoot();
+		assert(submit(request)==Event::ARS_SENT && submit(arsAck)==Event::ARS_ACK);
+		assert(next(Link::UP)[6]==(Link::RF_ALIAS|3U));
+		assert(!service.registeredIP(radio) && submit(ready)==Event::NONE);
+		service.clock(50001U);
+		next(Link::DOWN);
+		assert(!service.registeredIP(radio) && submit(request)==Event::NONE);
+		coldBoot();
+		assert(submit(request)==Event::ARS_SENT && submit(arsAck)==Event::ARS_ACK);
+		assert(next(Link::UP)[6]==(Link::RF_ALIAS|3U));
+		assert(!service.registeredIP(radio));
+		f.op=Link::TX;
+		f.session=1;
+		f.ip=poolFirst;
+		f.flags=0;
+		assert(service.transmit(f,nid,true,reply)==Event::NONE);
+		assert(next(Link::STATUS)[6]==Link::INVALID);
+		f.data.resize(33);
+		assert(packet.encode(f.data.data(),33,1)==33);
+		assert(service.transmit(f,nid,true,reply)==Event::GATEWAY_TX);
+		next(Link::STATUS);
+		assert(submit(probeAck)==Event::UDP_ACK && !service.registeredIP(radio));
+		assert(next(Link::STATUS)[6]==Link::ACK);
+		assert(submit(ready)==Event::GATEWAY_RX && service.registeredIP(radio)==poolFirst);
+		Frame fresh=next(Link::RX);
+		assert(fresh[16]==0U && fresh[17]==0x36U && fresh[18]==0xeeU && fresh[19]==0x80U);
+		service.clock(61000U);
+		assert(service.registeredIP(radio)==poolFirst);
+		// Two lost ARS ACKs during a refresh permit one TMS check.
+		// A radio ACK alone cannot resume ordinary service.
+		const Frame savedProbe=f.data;
+		auto sendARSReply = [&]() {
+			unsigned char bytes[]={0,2,0xBF,1};
+			CP25UDP response{CP25FNE::SERVER,poolFirst,4005U,4005U,bytes,sizeof(bytes)};
+			f.data.resize(32U);
+			assert(response.encode(f.data.data(),32U,3U)==32U);
+			++f.request;
+			assert(service.transmit(f,nid,true,reply)==Event::GATEWAY_TX);
+			assert(next(Link::STATUS)[6]==Link::QUEUED);
+			service.clock(12000U);
+			assert(next(Link::STATUS)[6]==Link::TIMEOUT);
+			f.data=savedProbe;
+			++f.request;
+		};
+		auto refresh = [&]() {
+			assert(submit(request)==Event::GATEWAY_RX);
+			next(Link::RX);
+			service.clock(1100U);
+			sendARSReply();
+			assert(service.transmit(f,nid,true,reply)==Event::NONE);
+			assert(next(Link::STATUS)[6]==Link::INVALID);
+			service.clock(1100U);
+			sendARSReply();
+			assert(submit(ready)==Event::NONE);
+			assert(service.transmit(f,nid,false,reply)==Event::NONE);
+			assert(next(Link::STATUS)[6]==Link::BUSY);
+			// A well-formed LRRP query is still forbidden. Disabling
+			// recovery also rejects the exact TMS service request.
+			f.data.resize(36U);
+			assert(query.encode(f.data.data(),36,2)==36);
+			assert(service.transmit(f,nid,true,reply)==Event::NONE);
+			assert(next(Link::STATUS)[6]==Link::INVALID);
+			f.data=savedProbe;
+			service.setARSRecovery(false);
+			assert(service.transmit(f,nid,true,reply)==Event::NONE);
+			assert(next(Link::STATUS)[6]==Link::INVALID);
+			service.setARSRecovery(true);
+			assert(service.transmit(f,nid,true,reply)==Event::GATEWAY_TX);
+			assert(next(Link::STATUS)[6]==Link::QUEUED);
+			assert(submit(probeAck)==Event::UDP_ACK);
+			assert(next(Link::STATUS)[6]==Link::ACK);
+			assert(submit(inbound)==Event::NONE);
+			assert(service.transmit(f,nid,true,reply)==Event::NONE);
+			assert(next(Link::STATUS)[6]==Link::INVALID);
+		};
+		refresh();
+		assert(submit(ready)==Event::GATEWAY_RX);
+		Frame verified=next(Link::RX);
+		assert(!verified[16] && !verified[17] && !verified[18] && !verified[19]);
+		service.clock(1000U);
+		refresh();
+		service.clock(16001U);
+		assert(submit(ready)==Event::NONE);
+		assert(service.transmit(f,nid,true,reply)==Event::NONE);
+		assert(next(Link::STATUS)[6]==Link::INVALID);
+		service.clock(3600000U);
+		next(Link::DOWN);
+		assert(!service.registeredIP(radio) && submit(ready)==Event::NONE);
+		assert(submit(request)==Event::NONE);
+		service.clock(60001U);
+		assert(submit(request)==Event::ARS_SENT && !service.registeredIP(radio));
 		service=CP25FNE{};
 		::close(conn);
 		::close(client);

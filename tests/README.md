@@ -1,5 +1,19 @@
 # P25 packet reception and conventional registration
 
+With recovery enabled for one Motorola alias, the loopback test also loses both ACKs for an ARS refresh during a previously verified lease. The host allows one exact TMS service probe after the second timeout. The test checks busy and invalid requests, blocked ordinary traffic, a successful service reply without extending the early lease, and rejection of a late reply. This path does not apply to a first registration.
+
+The loopback test builds synthetic confirmed SAP 4 packets for an external PAN terminal. It checks the default address rejection, explicit LLID and private address binding, ARS and recovery gates, UDP ports and length, ACK sequence and translation to the reserved IP. Two counters each arrive four times with the same N(S). Every valid copy receives an ACK and a P25D RX frame. The receiving application suppresses duplicate counters.
+
+The return path uses the radio's logical lease in P25D and the explicitly bound terminal address on RF. Tests decode the outgoing confirmed PDU and verify the four-byte value, IP and UDP checksums, ports and target. A superseded counter, stale session, direct client address in P25D, busy channel, consumed response and expired window all fail without RF transmission.
+
+Padded samples exercise both directions at 16, 64, 128, 256, 400 and 416 bytes. The first four bytes hold the big-endian counter. Each remaining byte at zero-based index `i` equals `(73*i + payload[i%4]) mod 256`. The test rejects a modified echo and an oversized 432-byte sample.
+
+For the 256-byte echo, the test requests six non-adjacent blocks spanning modem writes and compares their encoded bits against the translated original. It then requests the last block and checks that the two-retry limit still applies.
+
+The short-receipt tests verify that a 256-byte diagnostic sample and an explicitly enabled 352-byte file envelope can each receive a matching four-byte token once. They reject a wrong token, a consumed window and a file envelope without the `/file` binding suffix.
+
+For grouped `P25F0002` frames only a request with byte 17 set to one and a zero low nibble in the token opens the reply window. The upper 28 bits must match. The gateway supplies the four receipt bits. The window is consumed once.
+
 Run `make test-p25-pdu` from the host source directory with P25 enabled and the usual build dependencies installed. The test runs offline with no modem or broker. POSIX builds also open an ephemeral TCP listener on loopback to exercise session recovery and confirmed delivery. It verifies silent reception by default and checks the modem queue with registration replies enabled.
 
 The test constructs selective retry responses in memory (TIA-102.BAAA-A §§ 6.4–6.5). It compares the coded retransmitted blocks against the originals, including their serial numbers and packet CRC, and checks the retry header separately. It exercises disjoint losses, delayed and duplicate responses, invalid block maps, bad CRC, channel occupancy, timeout and the retry limit. These cases do not modify the vector file.
@@ -10,7 +24,19 @@ The single-PDU length sweep checks 1 through 200 UTF-16 units. Each RF burst is 
 
 With SelfOnly enabled, a second station needs both WhiteList and FNEIds for registration replies. The modem queue test checks each filter independently and verifies that listen-only mode suppresses replies even when both allow the station.
 
+The conventional Status Update test feeds synthetic TSDUs to the modem input. For codes 1, 2 and 1 it decodes the queued response, checks its NID and CRC, and compares the ACK fields with the expected dispatch and radio addresses. The test also feeds the ACK back into the input to check that it produces no reply. Missing configuration, a different target, invalid frames, access restrictions, simplex, remote gateway, listen-only mode and a pending transmission must all suppress the response.
+
+To opt in, set `FNEStatusTarget` under `[P25]` to the decimal dispatch address used by the radios for Status Updates. The default is empty. The sender must be listed in `FNEIds`. A status acknowledgement confirms RF reception only. It does not indicate delivery to a dispatch application or acknowledgement by an operator.
+
+On Unix the same test opens a loopback P25D connection. After HELLO and SNAPSHOT it checks operation 15 (RADIO_STATUS) without an IP registration. The sender ID is in the header, with zero session, request and IP. The payload is the user status byte, unit status byte and three-byte big-endian dispatch address. A flag of 1 means the host queued the ACK. A busy queue produces a separate reception with flag 0. Operation 7 remains the result of a UDP transmission.
+
+With a configured dispatch address, a duplex host advertises P25D operation 16 after SNAPSHOT using zero header fields and a three-byte dispatch address. A command has a radio ID, a nonzero request number and no payload. The host reports queued (1), busy (4) or invalid (5). A matching STS_Q_RSP within eight seconds is returned once with flag 2 and the same five payload bytes as operation 15. The radio protocol does not carry the P25D request number. The host enforces a 15-second cooldown and does not retry.
+
+The loopback test decodes the outbound 0x1A block and checks its checksum and both addresses. An ordinary 0x18 update can still be acknowledged during a query. Only an addressed 0x19 response completes it. Unsolicited, corrupt, late, duplicate and wrong-target responses produce no new transmission.
+
 Pool tests decode the actual ACCEPT, exercise malformed ranges, capacity, explicit IP conflicts, expiry and strict registration. The loopback test checks IP_POOL ordering, the RF alias flag, checksums of translated ARS and TMS datagrams and RESTORE after a new host snapshot. Legacy registration vectors must keep passing when the pool is omitted.
+
+The optional `FNEARSRecovery=1` under `[P25]` requires one authorised ID, a Motorola RF alias, an IP pool and the external gateway. The default is off. After the initial RESTORE window, a fresh ARS request with matching identity and addresses can start a check. The radio must acknowledge the ARS response and answer a new TMS service probe before normal traffic is allowed. A failed check or expired lease clears state and imposes a 60-second pause before another fresh ARS attempt. An explicit DISCONNECT requires CONNECT. The loopback test covers invalid requests, unsolicited TMS, link ACK alone, timeout, reset, a verified response and subsequent expiry.
 
 `P25PDUVectors.bin` contains 181 synthetic 216-byte modem frames without serial framing or RSSI. The test passes sync flags separately. Physical sync and NID are placeholders in the generated boundary cases. The control test sets the NID before injecting such a frame.
 
